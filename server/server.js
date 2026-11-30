@@ -46,6 +46,53 @@ app.get('/api/health', (req, res) => {
   });
 });
 
+// WebRTC ICE configuration endpoint (STUN defaults + optional TURN via env vars)
+app.get('/api/ice-config', async (req, res) => {
+  const defaultIceServers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun3.l.google.com:19302' },
+    { urls: 'stun:stun4.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
+    { urls: 'stun:global.stun.twilio.com:3478' }
+  ];
+
+  try {
+    if (process.env.ICE_SERVERS_JSON) {
+      const custom = JSON.parse(process.env.ICE_SERVERS_JSON);
+      if (Array.isArray(custom) && custom.length > 0) {
+        return res.json({ iceServers: custom });
+      }
+    }
+
+    const iceServers = [...defaultIceServers];
+
+    if (process.env.TURN_URL) {
+      const turnEntry = { urls: process.env.TURN_URL };
+      if (process.env.TURN_USERNAME) turnEntry.username = process.env.TURN_USERNAME;
+      if (process.env.TURN_CREDENTIAL) turnEntry.credential = process.env.TURN_CREDENTIAL;
+      iceServers.push(turnEntry);
+    }
+
+    if (process.env.METERED_APP_NAME && process.env.METERED_API_KEY) {
+      const meteredUrl = `https://${process.env.METERED_APP_NAME}.metered.live/api/v1/turn/credentials?apiKey=${encodeURIComponent(process.env.METERED_API_KEY)}`;
+      const response = await fetch(meteredUrl);
+      if (response.ok) {
+        const meteredServers = await response.json();
+        if (Array.isArray(meteredServers)) {
+          iceServers.push(...meteredServers);
+        }
+      }
+    }
+
+    res.json({ iceServers });
+  } catch (err) {
+    console.warn('[API] /api/ice-config fallback to default STUN:', err.message);
+    res.json({ iceServers: defaultIceServers });
+  }
+});
+
 // Create a new room
 app.post('/api/rooms', (req, res) => {
   try {

@@ -22,6 +22,14 @@ function setupSocket(io) {
         const cleanUserName = String(userName).trim().slice(0, 30);
         const cleanUserId = String(userId || uuidv4()).trim();
 
+        // Cleanly exit previous room if already joined to another room
+        if (socket.data.roomId && socket.data.roomId !== cleanRoomId) {
+          handleUserExit(socket, io);
+        } else if (socket.data.roomId === cleanRoomId) {
+          // Remove stale entry before re-registering (e.g. reconnect on same room)
+          store.removeParticipant(cleanRoomId, socket.id);
+        }
+
         // Ensure room exists in store
         let room = store.getRoom(cleanRoomId);
         if (!room) {
@@ -245,7 +253,7 @@ function setupSocket(io) {
     });
 
     // 6b. Viewer requests offer from active screen sharer
-    socket.on('screen:request-offer', ({ sharerSocketId }) => {
+    socket.on('screen:request-offer', ({ sharerSocketId, force } = {}) => {
       try {
         const targetId = sharerSocketId || (store.getScreenSharer(socket.data.roomId)?.socketId);
         if (!targetId) return;
@@ -253,7 +261,8 @@ function setupSocket(io) {
         io.to(targetId).emit('screen:offer-requested', {
           viewerSocketId: socket.id,
           viewerUserId: socket.data.userId,
-          viewerName: socket.data.userName
+          viewerName: socket.data.userName,
+          force: Boolean(force)
         });
       } catch (err) {
         console.error('[Socket] screen:request-offer error:', err);

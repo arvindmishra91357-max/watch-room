@@ -254,9 +254,10 @@
   // Socket Connection & Room Lifecycle
   // ==========================================================================
   function connectSocket() {
-    if (socket && socket.connected) return socket;
+    if (socket) return socket;
 
     socket = io();
+    setupWebRTC(socket);
 
     socket.on('connect', () => {
       console.log('[Socket] Connected to server with ID:', socket.id);
@@ -282,6 +283,10 @@
       showToast(message, 'error');
     });
 
+    socket.on('screen:error', ({ message }) => {
+      showToast(message || 'Screen sharing error.', 'error');
+    });
+
     // Room joined response
     socket.on('room:joined', (data) => {
       currentRoomName = data.room.name;
@@ -294,14 +299,11 @@
       // Load persistent chat history
       ChatManager.loadHistory(data.messages);
 
-      // Initialize WebRTC with this socket
-      setupWebRTC(socket);
-
-      // If someone is already sharing screen, show live banner and request stream
+      // If someone is already sharing screen, show live banner and ensure WebRTC stream
       if (data.screenSharer) {
-        handleRemoteScreenActive(data.screenSharer.userName);
         if (data.screenSharer.socketId !== socket.id) {
-          ScreenShareManager.requestOfferFromSharer(data.screenSharer.socketId);
+          handleRemoteScreenActive(data.screenSharer.userName);
+          ScreenShareManager.ensureViewerStream(data.screenSharer);
         }
       } else {
         handleScreenInactive();
@@ -315,7 +317,6 @@
       console.log('[App] Screen share started by:', sharerInfo.userName);
       if (sharerInfo.socketId !== socket.id) {
         handleRemoteScreenActive(sharerInfo.userName);
-        ScreenShareManager.requestOfferFromSharer(sharerInfo.socketId);
       }
     });
 
@@ -351,7 +352,10 @@
     ScreenShareManager.init(sock, {
       onStreamActive: (stream, sharerInfo, isLocal) => {
         isSharingLocalScreen = isLocal;
-        mainScreenVideo.srcObject = stream;
+        const streamChanged = mainScreenVideo.srcObject !== stream;
+        if (streamChanged) {
+          mainScreenVideo.srcObject = stream;
+        }
         mainScreenVideo.classList.remove('hidden');
         noStreamPlaceholder.classList.add('hidden');
         videoFloatingControls.classList.remove('hidden');
@@ -369,12 +373,15 @@
           mainScreenVideo.muted = true;
           audioIconOn.classList.add('hidden');
           audioIconMuted.classList.remove('hidden');
-          mainScreenVideo.play().catch(e => console.warn('[Video] Presenter play warning:', e));
-        } else {
+          if (streamChanged || mainScreenVideo.paused) {
+            mainScreenVideo.play().catch(e => console.warn('[Video] Presenter play warning:', e));
+          }
+        } else if (streamChanged || mainScreenVideo.paused) {
           // Viewer stream playback with autoplay policy fallback
           const playPromise = mainScreenVideo.play();
           if (playPromise !== undefined) {
             playPromise.catch((err) => {
+              if (err && err.name === 'AbortError') return;
               console.warn('[Video] Browser autoplay policy blocked unmuted video. Falling back to muted playback:', err);
               mainScreenVideo.muted = true;
               audioIconOn.classList.add('hidden');
@@ -399,7 +406,7 @@
 
   function handleRemoteScreenActive(sharerName) {
     presenterOverlay.classList.remove('hidden');
-    presenterOverlayText.textContent = `${sharerName} is sharing their screen`;
+    presenterOverlayText.textContent = `Connecting to ${sharerName}'s screen...`;
     sharingLiveBadge.classList.remove('hidden');
     noStreamPlaceholder.classList.add('hidden');
     mainScreenVideo.classList.remove('hidden');
@@ -409,6 +416,9 @@
   function handleScreenInactive() {
     isSharingLocalScreen = false;
     mainScreenVideo.srcObject = null;
+    mainScreenVideo.muted = false;
+    audioIconOn.classList.remove('hidden');
+    audioIconMuted.classList.add('hidden');
     mainScreenVideo.classList.add('hidden');
     videoFloatingControls.classList.add('hidden');
     presenterOverlay.classList.add('hidden');
@@ -489,10 +499,9 @@
   function leaveRoom() {
     if (!currentRoomId) return;
 
-    // Stop screen share if active
-    if (isSharingLocalScreen) {
-      ScreenShareManager.stopScreenShare();
-    }
+    // Reset WebRTC state (stops local share if active and closes remote peer connections)
+    ScreenShareManager.reset();
+    handleScreenInactive();
 
     if (socket) {
       socket.emit('room:leave');
@@ -619,8 +628,9 @@
     // 2. Change Name Modal
     btnOpenChangeName.addEventListener('click', openChangeNameModal);
     lobbyChangeNameBtn.addEventListener('click', openChangeNameModal);
-    if (userProfileWidget) {
-      userProfileWidget.addEventListener('click', (e) => {
+    const userProfileWidgetEl = document.getElementById('userProfileWidget');
+    if (userProfileWidgetEl) {
+      userProfileWidgetEl.addEventListener('click', (e) => {
         if (e.target.closest('#btnOpenChangeName')) return;
         openChangeNameModal();
       });
@@ -703,7 +713,7 @@
         ScreenShareManager.stopScreenShare();
       } else {
         try {
-          await ScreenShareManager.startScreenShare(currentParticipants);
+          await ScreenShareManager.startScreenShare(() => currentParticipants);
         } catch (err) {
           if (err.message === 'MOBILE_NOT_SUPPORTED') {
             mobileWarningModal.classList.remove('hidden');
