@@ -209,12 +209,14 @@ async function runTests() {
   const answerEmits = viewerSocket.emitted.filter((e) => e.event === 'screen:signal' && e.args[0].signalData.type === 'answer');
   assert.strictEqual(answerEmits.length, 1, 'Viewer should send 1 answer');
 
-  // Simulate remote tracks arriving
+  // Simulate remote tracks arriving (audio first, then video)
   const remoteVid = new MockMediaStreamTrack('video', 'remote-vid');
   const remoteAud = new MockMediaStreamTrack('audio', 'remote-aud');
-  viewerPc.ontrack({ track: remoteVid });
+  viewerStream = null;
   viewerPc.ontrack({ track: remoteAud });
-  assert(viewerStream, 'Viewer onStreamActive should be called');
+  assert.strictEqual(viewerStream, null, 'Audio-only track should wait for video track before activating video UI');
+  viewerPc.ontrack({ track: remoteVid });
+  assert(viewerStream, 'Viewer onStreamActive should be called once video track arrives');
   assert.strictEqual(viewerStream.getTracks().length, 2, 'Viewer stream should contain both video and audio tracks');
   assert.strictEqual(viewerSharerName, 'Arvind', 'Sharer name should be preserved from ensureViewerStream');
 

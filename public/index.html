@@ -264,6 +264,8 @@
               
               <!-- Video Element for remote or local screen stream -->
               <video id="mainScreenVideo" class="screen-video hidden" autoplay playsinline></video>
+              <!-- Relay Canvas Fallback (used automatically when P2P ICE is blocked by NAT/firewall) -->
+              <canvas id="relayScreenCanvas" class="screen-video hidden"></canvas>
 
               <!-- Floating Top-Left Presenter Overlay Tag -->
               <div id="presenterOverlay" class="presenter-overlay hidden">

@@ -1,7 +1,8 @@
 /**
  * WebRTC Module: Screen Sharing & Peer-to-Peer Media Streaming
  * Handles screen capture, mobile browser capability detection, candidate queuing,
- * per-peer serialized signaling, and reliable WebRTC mesh with STUN/TURN support.
+ * per-peer serialized signaling, STUN/TURN ICE config, and automatic Socket.IO
+ * canvas relay fallback when P2P ICE is blocked by symmetric NAT/firewalls.
  */
 
 (function (window) {
@@ -35,17 +36,34 @@
       this.candidateQueues = new Map(); // targetSocketId -> Array<candidateInit>
       this.pendingOffers = new Set(); // targetSocketId currently creating offer
       this.signalQueues = new Map(); // peerSocketId -> Promise chain
+
+      // Viewer frame verification & fallback timers
+      this.hasRenderedRemoteVideo = false;
+      this.isRelayActive = false;
       this.viewerOfferCheckTimer = null;
-      this.viewerWatchdogTimer = null;
-      this.viewerRetryCount = 0;
+      this.viewerRetryTimer = null;
+      this.viewerRelayFallbackTimer = null;
+
+      // Presenter relay encoder state (active only when a viewer's P2P ICE fails)
+      this.relayViewers = new Map(); // viewerSocketId -> { inFlightUntil }
+      this.relayInterval = null;
+      this.relayCapturing = false;
+      this.relayVideoEl = null;
+      this.relayCanvasEl = null;
+
+      // Callbacks
       this.onStreamActive = null; // callback(stream, sharerInfo, isLocal)
       this.onStreamInactive = null; // callback()
+      this.onRelayFrame = null; // callback({ width, height, mimeType, frame, sharerName })
+      this.onRelayStatus = null; // callback(sharerName)
       this.onError = null; // callback(errorMsg)
     }
 
-    init(socket, { onStreamActive, onStreamInactive, onError }) {
+    init(socket, { onStreamActive, onStreamInactive, onRelayFrame, onRelayStatus, onError }) {
       this.onStreamActive = onStreamActive;
       this.onStreamInactive = onStreamInactive;
+      this.onRelayFrame = onRelayFrame;
+      this.onRelayStatus = onRelayStatus;
       this.onError = onError;
 
       this.loadIceConfig();
@@ -105,7 +123,7 @@
         this.currentSharerSocketId = sharerInfo.socketId;
         this.currentSharerName = sharerInfo.userName;
 
-        // If I am NOT the sharer, ensure stream arrives (fallback request if sharer didn't initiate)
+        // If I am NOT the sharer, ensure stream arrives (P2P + relay fallback if NAT blocks P2P)
         if (sharerInfo.socketId !== this.socket.id) {
           console.log(`[WebRTC] ${sharerInfo.userName} started sharing. Preparing viewer stream...`);
           this.ensureViewerStream(sharerInfo, { delayMs: 450 });
@@ -115,6 +133,8 @@
       const onScreenStopped = () => {
         console.log('[WebRTC] Screen sharing stopped.');
         this.clearViewerTimers();
+        this.hasRenderedRemoteVideo = false;
+        this.isRelayActive = false;
         this.closeAllConnections();
         this.currentSharerSocketId = null;
         this.currentSharerName = null;
@@ -150,7 +170,50 @@
 
       const onParticipantLeft = ({ socketId }) => {
         if (!socketId) return;
+        this.relayViewers.delete(socketId);
+        if (this.relayViewers.size === 0) {
+          this.stopRelayLoop();
+        }
         this.cleanupPeer(socketId);
+      };
+
+      const onRelayRequested = ({ viewerSocketId, viewerName }) => {
+        if (!this.isBroadcasting || !this.localStream || !viewerSocketId || viewerSocketId === this.socket.id) return;
+        console.log(`[Relay] Enabling stream relay fallback for viewer ${viewerName || viewerSocketId}`);
+        this.relayViewers.set(viewerSocketId, { inFlightUntil: 0 });
+        this.startRelayLoop();
+      };
+
+      const onRelayStopped = ({ viewerSocketId }) => {
+        if (!viewerSocketId) return;
+        this.relayViewers.delete(viewerSocketId);
+        if (this.relayViewers.size === 0) {
+          this.stopRelayLoop();
+        }
+      };
+
+      const onRelayAck = ({ viewerSocketId }) => {
+        const entry = this.relayViewers.get(viewerSocketId);
+        if (entry) {
+          entry.inFlightUntil = 0;
+        }
+      };
+
+      const onRelayFrame = (payload) => {
+        if (!payload || !payload.frame) return;
+        if (payload.fromSocketId !== this.currentSharerSocketId) return;
+        if (this.hasRenderedRemoteVideo) return;
+
+        this.isRelayActive = true;
+        if (this.onRelayFrame) {
+          this.onRelayFrame({
+            ...payload,
+            sharerName: this.currentSharerName || 'Presenter'
+          });
+        }
+        if (this.socket) {
+          this.socket.emit('screen:relay-ack', { sharerSocketId: payload.fromSocketId });
+        }
       };
 
       this.boundListeners = {
@@ -159,7 +222,11 @@
         'screen:signal': onScreenSignal,
         'screen:offer-requested': onOfferRequested,
         'room:participant-joined': onParticipantJoined,
-        'room:participant-left': onParticipantLeft
+        'room:participant-left': onParticipantLeft,
+        'screen:relay-requested': onRelayRequested,
+        'screen:relay-stopped': onRelayStopped,
+        'screen:relay-ack': onRelayAck,
+        'screen:relay-frame': onRelayFrame
       };
 
       for (const [event, handler] of Object.entries(this.boundListeners)) {
@@ -172,20 +239,45 @@
         clearTimeout(this.viewerOfferCheckTimer);
         this.viewerOfferCheckTimer = null;
       }
-      if (this.viewerWatchdogTimer) {
-        clearTimeout(this.viewerWatchdogTimer);
-        this.viewerWatchdogTimer = null;
+      if (this.viewerRetryTimer) {
+        clearTimeout(this.viewerRetryTimer);
+        this.viewerRetryTimer = null;
       }
-      this.viewerRetryCount = 0;
-    }
-
-    hasLiveRemoteVideoTrack() {
-      if (!this.remoteStream) return false;
-      return this.remoteStream.getVideoTracks().some((t) => t.readyState === 'live');
+      if (this.viewerRelayFallbackTimer) {
+        clearTimeout(this.viewerRelayFallbackTimer);
+        this.viewerRelayFallbackTimer = null;
+      }
     }
 
     /**
-     * Ensures viewer receives an offer from the active sharer without causing duplicate offer storms
+     * Called by UI once <video> actually decodes non-zero dimensions on viewer side
+     */
+    notifyVideoFrameReceived() {
+      if (this.isBroadcasting) return;
+      this.hasRenderedRemoteVideo = true;
+      this.clearViewerTimers();
+
+      if (this.isRelayActive && this.socket && this.currentSharerSocketId) {
+        this.isRelayActive = false;
+        this.socket.emit('screen:stop-relay', { sharerSocketId: this.currentSharerSocketId });
+      }
+    }
+
+    activateRelayFallback(sharerId) {
+      if (!this.socket || !sharerId || this.isBroadcasting) return;
+      if (this.hasRenderedRemoteVideo || this.isRelayActive) return;
+
+      console.warn(`[WebRTC] P2P video not received from ${sharerId}. Switching to Socket.IO relay fallback...`);
+      this.isRelayActive = true;
+      if (this.onRelayStatus) {
+        this.onRelayStatus(this.currentSharerName || 'Presenter');
+      }
+      this.socket.emit('screen:request-relay', { sharerSocketId: sharerId });
+    }
+
+    /**
+     * Ensures viewer receives video from the active sharer without duplicate offer storms,
+     * and falls back automatically to relay if P2P ICE is blocked.
      */
     ensureViewerStream(sharerInfo, { delayMs = 200 } = {}) {
       if (!this.socket || !sharerInfo || !sharerInfo.socketId) return;
@@ -193,11 +285,13 @@
 
       this.currentSharerSocketId = sharerInfo.socketId;
       this.currentSharerName = sharerInfo.userName || 'Presenter';
+      this.hasRenderedRemoteVideo = false;
+      this.isRelayActive = false;
       this.clearViewerTimers();
 
       const sharerId = sharerInfo.socketId;
 
-      // Request an offer only if one hasn't already established a connection
+      // Step 1: Request offer if sharer hasn't already initiated one
       this.viewerOfferCheckTimer = setTimeout(() => {
         this.viewerOfferCheckTimer = null;
         if (this.currentSharerSocketId !== sharerId || this.isBroadcasting) return;
@@ -213,23 +307,26 @@
         }
       }, delayMs);
 
-      // Watchdog: if no live video track arrives within 4.5s, request a forced fresh offer
-      const scheduleWatchdog = () => {
-        this.viewerWatchdogTimer = setTimeout(() => {
-          this.viewerWatchdogTimer = null;
-          if (this.currentSharerSocketId !== sharerId || this.isBroadcasting) return;
-          if (this.hasLiveRemoteVideoTrack()) return;
+      // Step 2: At 2.5s, only retry if no offer arrived at all or connection failed
+      this.viewerRetryTimer = setTimeout(() => {
+        this.viewerRetryTimer = null;
+        if (this.currentSharerSocketId !== sharerId || this.isBroadcasting) return;
+        if (this.hasRenderedRemoteVideo || this.isRelayActive) return;
 
-          if (this.viewerRetryCount < 2) {
-            this.viewerRetryCount += 1;
-            console.warn(`[WebRTC] No video track received yet from ${sharerId}. Retrying offer (${this.viewerRetryCount}/2)...`);
-            this.requestOfferFromSharer(sharerId, { force: true });
-            scheduleWatchdog();
-          }
-        }, 4500);
-      };
+        const pc = this.peerConnections.get(sharerId);
+        if (!pc || pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
+          this.requestOfferFromSharer(sharerId, { force: true });
+        }
+      }, 2500);
 
-      scheduleWatchdog();
+      // Step 3: At 5s, if P2P still hasn't rendered any video frame (NAT/Firewall/no TURN), enable relay fallback
+      this.viewerRelayFallbackTimer = setTimeout(() => {
+        this.viewerRelayFallbackTimer = null;
+        if (this.currentSharerSocketId !== sharerId || this.isBroadcasting) return;
+        if (!this.hasRenderedRemoteVideo) {
+          this.activateRelayFallback(sharerId);
+        }
+      }, 5000);
     }
 
     /**
@@ -284,6 +381,10 @@
 
         // Clear any leftover viewer connections/timers before starting broadcast
         this.clearViewerTimers();
+        this.hasRenderedRemoteVideo = false;
+        this.isRelayActive = false;
+        this.stopRelayLoop();
+        this.relayViewers.clear();
         this.closeAllConnections();
 
         this.isBroadcasting = true;
@@ -341,6 +442,8 @@
       this.isBroadcasting = false;
       this.currentSharerSocketId = null;
       this.currentSharerName = null;
+      this.stopRelayLoop();
+      this.relayViewers.clear();
       this.closeAllConnections();
 
       if (this.localStream) {
@@ -368,10 +471,118 @@
       if (this.isBroadcasting || this.localStream) {
         this.stopScreenShare();
       }
+      if (this.isRelayActive && this.socket && this.currentSharerSocketId) {
+        this.socket.emit('screen:stop-relay', { sharerSocketId: this.currentSharerSocketId });
+      }
       this.clearViewerTimers();
+      this.hasRenderedRemoteVideo = false;
+      this.isRelayActive = false;
+      this.stopRelayLoop();
+      this.relayViewers.clear();
       this.closeAllConnections();
       this.currentSharerSocketId = null;
       this.currentSharerName = null;
+    }
+
+    /**
+     * Presenter-side adaptive canvas frame relay loop (only runs while relayViewers.size > 0)
+     */
+    startRelayLoop() {
+      if (this.relayInterval || !this.localStream || typeof document === 'undefined') return;
+
+      const videoEl = document.createElement('video');
+      videoEl.muted = true;
+      videoEl.playsInline = true;
+      videoEl.autoplay = true;
+      videoEl.srcObject = this.localStream;
+      videoEl.play().catch(() => {});
+
+      const canvasEl = document.createElement('canvas');
+      const ctx = canvasEl.getContext('2d');
+      this.relayVideoEl = videoEl;
+      this.relayCanvasEl = canvasEl;
+
+      const encodeFrame = () => {
+        if (!this.isBroadcasting || !this.localStream || this.relayViewers.size === 0) {
+          this.stopRelayLoop();
+          return;
+        }
+        if (this.relayCapturing || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
+          return;
+        }
+
+        const now = Date.now();
+        const readyViewers = [];
+        for (const [viewerId, meta] of this.relayViewers.entries()) {
+          if (now >= meta.inFlightUntil) {
+            readyViewers.push(viewerId);
+          }
+        }
+        if (readyViewers.length === 0) return;
+
+        const maxW = 1280;
+        const scale = videoEl.videoWidth > maxW ? maxW / videoEl.videoWidth : 1;
+        const targetW = Math.max(2, Math.round(videoEl.videoWidth * scale));
+        const targetH = Math.max(2, Math.round(videoEl.videoHeight * scale));
+
+        if (canvasEl.width !== targetW || canvasEl.height !== targetH) {
+          canvasEl.width = targetW;
+          canvasEl.height = targetH;
+        }
+
+        ctx.drawImage(videoEl, 0, 0, targetW, targetH);
+        this.relayCapturing = true;
+
+        const sendBlob = (blob) => {
+          if (!blob || !this.isBroadcasting || !this.socket || this.relayViewers.size === 0) {
+            this.relayCapturing = false;
+            return;
+          }
+          blob.arrayBuffer().then((buffer) => {
+            const sendTime = Date.now();
+            for (const viewerId of readyViewers) {
+              const entry = this.relayViewers.get(viewerId);
+              if (entry) {
+                entry.inFlightUntil = sendTime + 700;
+                this.socket.emit('screen:relay-frame', {
+                  targetSocketId: viewerId,
+                  width: targetW,
+                  height: targetH,
+                  mimeType: blob.type || 'image/webp',
+                  frame: buffer
+                });
+              }
+            }
+          }).catch(() => {}).finally(() => {
+            this.relayCapturing = false;
+          });
+        };
+
+        canvasEl.toBlob((blob) => {
+          if (blob) {
+            sendBlob(blob);
+          } else {
+            canvasEl.toBlob(sendBlob, 'image/jpeg', 0.72);
+          }
+        }, 'image/webp', 0.72);
+      };
+
+      this.relayInterval = setInterval(encodeFrame, 90);
+    }
+
+    stopRelayLoop() {
+      if (this.relayInterval) {
+        clearInterval(this.relayInterval);
+        this.relayInterval = null;
+      }
+      this.relayCapturing = false;
+      if (this.relayVideoEl) {
+        try {
+          this.relayVideoEl.srcObject = null;
+        } catch (e) {}
+        this.relayVideoEl = null;
+      }
+      this.relayCanvasEl = null;
     }
 
     /**
@@ -481,14 +692,16 @@
           this.remoteStream.addTrack(event.track);
         }
 
-        if (event.track.kind === 'video') {
-          this.clearViewerTimers();
-        }
-
         const notifyActive = () => {
           if (this.peerConnections.get(targetSocketId) !== pc) return;
-          if (this.onStreamActive && this.remoteStream) {
-            this.onStreamActive(this.remoteStream, { userName: this.currentSharerName || 'Presenter' }, false);
+          if (!this.remoteStream || this.remoteStream.getVideoTracks().length === 0) return;
+          if (this.onStreamActive) {
+            this.onStreamActive(
+              this.remoteStream,
+              { userName: this.currentSharerName || 'Presenter' },
+              false,
+              { trackKind: event.track.kind }
+            );
           }
         };
 
@@ -507,11 +720,9 @@
         if (this.peerConnections.get(targetSocketId) !== pc) return;
         console.log(`[WebRTC] Peer ${targetSocketId} ICE connection state: ${pc.iceConnectionState}`);
         if (pc.iceConnectionState === 'failed') {
-          console.warn(`[WebRTC] ICE connection failed with ${targetSocketId}. Triggering recovery...`);
-          if (this.isBroadcasting) {
-            this.createOfferForPeer(targetSocketId, { force: true });
-          } else if (this.currentSharerSocketId === targetSocketId) {
-            this.requestOfferFromSharer(targetSocketId, { force: true });
+          console.warn(`[WebRTC] ICE connection failed with ${targetSocketId}.`);
+          if (!this.isBroadcasting && this.currentSharerSocketId === targetSocketId && !this.hasRenderedRemoteVideo) {
+            this.activateRelayFallback(targetSocketId);
           }
         }
       };
@@ -519,7 +730,12 @@
       pc.onconnectionstatechange = () => {
         if (this.peerConnections.get(targetSocketId) !== pc) return;
         console.log(`[WebRTC] Peer ${targetSocketId} connection state: ${pc.connectionState}`);
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (pc.connectionState === 'failed') {
+          this.peerConnections.delete(targetSocketId);
+          if (!this.isBroadcasting && this.currentSharerSocketId === targetSocketId && !this.hasRenderedRemoteVideo) {
+            this.activateRelayFallback(targetSocketId);
+          }
+        } else if (pc.connectionState === 'closed') {
           this.peerConnections.delete(targetSocketId);
         }
       };

@@ -269,6 +269,65 @@ function setupSocket(io) {
       }
     });
 
+    // 6c. Relay fallback signaling when direct P2P WebRTC ICE is blocked by NAT/firewall
+    socket.on('screen:request-relay', ({ sharerSocketId } = {}) => {
+      try {
+        const targetId = sharerSocketId || (store.getScreenSharer(socket.data.roomId)?.socketId);
+        if (!targetId || targetId === socket.id) return;
+
+        io.to(targetId).emit('screen:relay-requested', {
+          viewerSocketId: socket.id,
+          viewerName: socket.data.userName
+        });
+      } catch (err) {
+        console.error('[Socket] screen:request-relay error:', err);
+      }
+    });
+
+    socket.on('screen:stop-relay', ({ sharerSocketId } = {}) => {
+      try {
+        const targetId = sharerSocketId || (store.getScreenSharer(socket.data.roomId)?.socketId);
+        if (!targetId || targetId === socket.id) return;
+
+        io.to(targetId).emit('screen:relay-stopped', {
+          viewerSocketId: socket.id
+        });
+      } catch (err) {
+        console.error('[Socket] screen:stop-relay error:', err);
+      }
+    });
+
+    socket.on('screen:relay-frame', ({ targetSocketId, width, height, mimeType, frame } = {}) => {
+      try {
+        if (!targetSocketId || !frame) return;
+        const currentSharer = store.getScreenSharer(socket.data.roomId);
+        if (!currentSharer || currentSharer.socketId !== socket.id) return;
+
+        io.to(targetSocketId).emit('screen:relay-frame', {
+          fromSocketId: socket.id,
+          width,
+          height,
+          mimeType,
+          frame
+        });
+      } catch (err) {
+        console.error('[Socket] screen:relay-frame error:', err);
+      }
+    });
+
+    socket.on('screen:relay-ack', ({ sharerSocketId } = {}) => {
+      try {
+        const targetId = sharerSocketId || (store.getScreenSharer(socket.data.roomId)?.socketId);
+        if (!targetId || targetId === socket.id) return;
+
+        io.to(targetId).emit('screen:relay-ack', {
+          viewerSocketId: socket.id
+        });
+      } catch (err) {
+        console.error('[Socket] screen:relay-ack error:', err);
+      }
+    });
+
     // 7. Explicit leave room
     socket.on('room:leave', () => {
       handleUserExit(socket, io);

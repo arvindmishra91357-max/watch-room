@@ -46,6 +46,7 @@
   const sharingLiveBadge = document.getElementById('sharingLiveBadge');
   const theaterWrapper = document.getElementById('theaterWrapper');
   const mainScreenVideo = document.getElementById('mainScreenVideo');
+  const relayScreenCanvas = document.getElementById('relayScreenCanvas');
   const presenterOverlay = document.getElementById('presenterOverlay');
   const presenterOverlayText = document.getElementById('presenterOverlayText');
   const noStreamPlaceholder = document.getElementById('noStreamPlaceholder');
@@ -349,12 +350,45 @@
   }
 
   function setupWebRTC(sock) {
+    let activeSharerLabel = 'Presenter';
+    let relayDrawVersion = 0;
+
+    const markRemoteVideoReady = () => {
+      if (isSharingLocalScreen) return;
+      if (mainScreenVideo.videoWidth > 0 && mainScreenVideo.videoHeight > 0) {
+        ScreenShareManager.notifyVideoFrameReceived();
+        if (relayScreenCanvas) {
+          relayScreenCanvas.classList.add('hidden');
+        }
+        mainScreenVideo.classList.remove('hidden');
+        presenterOverlayText.textContent = `${activeSharerLabel} is sharing their screen`;
+      }
+    };
+
+    mainScreenVideo.addEventListener('loadeddata', markRemoteVideoReady);
+    mainScreenVideo.addEventListener('playing', markRemoteVideoReady);
+    mainScreenVideo.addEventListener('resize', markRemoteVideoReady);
+
     ScreenShareManager.init(sock, {
-      onStreamActive: (stream, sharerInfo, isLocal) => {
+      onStreamActive: (stream, sharerInfo, isLocal, meta = {}) => {
         isSharingLocalScreen = isLocal;
-        const streamChanged = mainScreenVideo.srcObject !== stream;
+        activeSharerLabel = sharerInfo.userName || 'Presenter';
+
+        if (!isLocal && stream.getVideoTracks().length === 0) {
+          return;
+        }
+
+        let streamChanged = mainScreenVideo.srcObject !== stream;
+        if (!isLocal && meta.trackKind === 'video' && !streamChanged && mainScreenVideo.videoWidth === 0) {
+          // Force media element to re-bind if audio arrived before video
+          mainScreenVideo.srcObject = null;
+          streamChanged = true;
+        }
         if (streamChanged) {
           mainScreenVideo.srcObject = stream;
+        }
+        if (relayScreenCanvas) {
+          relayScreenCanvas.classList.add('hidden');
         }
         mainScreenVideo.classList.remove('hidden');
         noStreamPlaceholder.classList.add('hidden');
@@ -362,9 +396,14 @@
         sharingLiveBadge.classList.remove('hidden');
 
         presenterOverlay.classList.remove('hidden');
-        presenterOverlayText.textContent = isLocal
-          ? 'You are sharing your screen'
-          : `${sharerInfo.userName || 'Presenter'} is sharing their screen`;
+        if (isLocal) {
+          presenterOverlayText.textContent = 'You are sharing your screen';
+        } else if (mainScreenVideo.videoWidth > 0) {
+          presenterOverlayText.textContent = `${activeSharerLabel} is sharing their screen`;
+          ScreenShareManager.notifyVideoFrameReceived();
+        } else {
+          presenterOverlayText.textContent = `Connecting to ${activeSharerLabel}'s screen...`;
+        }
 
         updateShareButtonState(isLocal);
 
@@ -389,10 +428,65 @@
               mainScreenVideo.play().then(() => {
                 showToast('Stream is playing muted. Click speaker icon to unmute.', 'info');
               }).catch((e) => {
+                if (e && e.name === 'AbortError') return;
                 console.error('[Video] Playback failed completely:', e);
               });
             });
           }
+        }
+      },
+      onRelayStatus: (sharerName) => {
+        activeSharerLabel = sharerName || 'Presenter';
+        presenterOverlay.classList.remove('hidden');
+        presenterOverlayText.textContent = `Switching to relay stream for ${activeSharerLabel}...`;
+      },
+      onRelayFrame: async ({ width, height, mimeType, frame, sharerName }) => {
+        if (!relayScreenCanvas || isSharingLocalScreen) return;
+        activeSharerLabel = sharerName || activeSharerLabel || 'Presenter';
+        const currentVersion = ++relayDrawVersion;
+
+        try {
+          const blob = new Blob([frame], { type: mimeType || 'image/webp' });
+          let drawable = null;
+          let objectUrl = null;
+
+          if (typeof createImageBitmap === 'function') {
+            drawable = await createImageBitmap(blob);
+          } else {
+            objectUrl = URL.createObjectURL(blob);
+            drawable = await new Promise((resolve, reject) => {
+              const img = new Image();
+              img.onload = () => resolve(img);
+              img.onerror = reject;
+              img.src = objectUrl;
+            });
+          }
+
+          if (currentVersion !== relayDrawVersion || ScreenShareManager.hasRenderedRemoteVideo) {
+            if (drawable && typeof drawable.close === 'function') drawable.close();
+            if (objectUrl) URL.revokeObjectURL(objectUrl);
+            return;
+          }
+
+          if (relayScreenCanvas.width !== width || relayScreenCanvas.height !== height) {
+            relayScreenCanvas.width = width;
+            relayScreenCanvas.height = height;
+          }
+          const ctx = relayScreenCanvas.getContext('2d');
+          ctx.drawImage(drawable, 0, 0, width, height);
+
+          if (drawable && typeof drawable.close === 'function') drawable.close();
+          if (objectUrl) URL.revokeObjectURL(objectUrl);
+
+          mainScreenVideo.classList.add('hidden');
+          noStreamPlaceholder.classList.add('hidden');
+          relayScreenCanvas.classList.remove('hidden');
+          videoFloatingControls.classList.remove('hidden');
+          sharingLiveBadge.classList.remove('hidden');
+          presenterOverlay.classList.remove('hidden');
+          presenterOverlayText.textContent = `${activeSharerLabel} is sharing their screen`;
+        } catch (err) {
+          console.warn('[Relay] Failed to render relay frame:', err);
         }
       },
       onStreamInactive: () => {
@@ -420,6 +514,11 @@
     audioIconOn.classList.remove('hidden');
     audioIconMuted.classList.add('hidden');
     mainScreenVideo.classList.add('hidden');
+    if (relayScreenCanvas) {
+      const ctx = relayScreenCanvas.getContext('2d');
+      if (ctx) ctx.clearRect(0, 0, relayScreenCanvas.width, relayScreenCanvas.height);
+      relayScreenCanvas.classList.add('hidden');
+    }
     videoFloatingControls.classList.add('hidden');
     presenterOverlay.classList.add('hidden');
     sharingLiveBadge.classList.add('hidden');
