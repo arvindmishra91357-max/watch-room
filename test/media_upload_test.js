@@ -126,9 +126,35 @@ async function runMediaUploadTest() {
   user1.emit('media:delete', { mediaId: compJson.media.id });
   await deletedBig;
 
+  // Test 6 simultaneous multi-file uploads in parallel
+  const batchIds = [];
+  await Promise.all(
+    Array.from({ length: 6 }, (_, i) => i).map(async (i) => {
+      const f = new FormData();
+      f.append('file', new Blob([`batch-file-${i}`], { type: 'text/plain' }), `batch_${i}.txt`);
+      f.append('uploaderId', 'u1');
+      f.append('uploaderName', 'Arvind');
+      f.append('autoPresent', i === 0 ? 'true' : 'false');
+      const r = await fetch(`${serverUrl}/api/rooms/${roomId}/upload`, { method: 'POST', body: f });
+      const j = await r.json();
+      assert.strictEqual(r.status, 201);
+      assert.strictEqual(j.success, true);
+      batchIds.push(j.media.id);
+    })
+  );
+
+  const listRes = await fetch(`${serverUrl}/api/rooms/${roomId}/media`);
+  const listJson = await listRes.json();
+  assert.strictEqual(listJson.mediaList.length, 6, 'All 6 uploaded files must appear in room mediaList');
+
+  for (const id of batchIds) {
+    user1.emit('media:delete', { mediaId: id });
+  }
+  await new Promise((r) => setTimeout(r, 200));
+
   user1.disconnect();
   user2.disconnect();
-  console.log('✓ ALL SHARED MEDIA & PARALLEL CHUNKED UPLOAD TESTS PASSED!');
+  console.log('✓ ALL SHARED MEDIA, 6-FILE BATCH & PARALLEL CHUNKED UPLOAD TESTS PASSED!');
 }
 
 runMediaUploadTest().catch((err) => {

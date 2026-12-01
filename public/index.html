@@ -434,7 +434,7 @@
               </div>
 
               <!-- Hidden File Inputs for Room Media/File Uploads & Instant Movie Stream -->
-              <input type="file" id="roomFileInput" class="hidden" aria-label="Upload file to room">
+              <input type="file" id="roomFileInput" class="hidden" multiple aria-label="Upload multiple files to room">
               <input type="file" id="instantMovieInput" class="hidden" accept="video/*,.mkv,.mp4,.webm,.mov,.m4v" aria-label="Stream local movie without uploading">
 
               <!-- Floating Modern Glassmorphic Action Dock -->
@@ -597,7 +597,7 @@
                       <polyline points="17 8 12 3 7 8"></polyline>
                       <line x1="12" y1="3" x2="12" y2="15"></line>
                     </svg>
-                    <span>Fast Upload (Any File / Movie)</span>
+                    <span>Fast Upload (Select 1 or 6+ Files)</span>
                   </button>
                   <button type="button" id="btnTabInstantMovie" class="btn btn-secondary btn-block btn-sm" title="Stream large local movie/video immediately without waiting for upload">
                     <span>⚡ Instant Watch Movie (0s Upload Wait)</span>
@@ -615,6 +615,7 @@
                     <span id="uploadProgressStats">Preparing...</span>
                     <button type="button" id="btnCancelUpload" class="btn btn-danger-outline btn-xs">Cancel</button>
                   </div>
+                  <ul id="uploadBatchList" class="upload-batch-list hidden"></ul>
                 </div>
               </div>
               <div id="mediaEmptyNotice" class="media-empty-notice">

@@ -2963,6 +2963,52 @@ body.keyboard-open .stage-container:not(.mobile-stage-collapsed) {
   color: var(--text-muted);
 }
 
+.upload-batch-list {
+  list-style: none;
+  margin-top: 8px;
+  max-height: 145px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-right: 2px;
+}
+
+.upload-batch-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: hsla(222, 40%, 15%, 0.55);
+  border: 1px solid var(--border-subtle);
+  font-size: 0.72rem;
+}
+
+.upload-batch-item-name {
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-main);
+}
+
+.upload-batch-item-status {
+  flex-shrink: 0;
+  font-weight: 700;
+  color: var(--accent-cyan);
+}
+
+.upload-batch-item-status.done {
+  color: var(--accent-emerald);
+}
+
+.upload-batch-item-status.error {
+  color: var(--accent-rose);
+}
+
 .upload-progress-label {
   display: flex;
   justify-content: space-between;

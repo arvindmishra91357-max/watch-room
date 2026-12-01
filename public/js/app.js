@@ -129,6 +129,7 @@
   const uploadProgressBar = document.getElementById('uploadProgressBar');
   const uploadProgressStats = document.getElementById('uploadProgressStats');
   const btnCancelUpload = document.getElementById('btnCancelUpload');
+  const uploadBatchList = document.getElementById('uploadBatchList');
   const mediaEmptyNotice = document.getElementById('mediaEmptyNotice');
   const mediaFilesList = document.getElementById('mediaFilesList');
   const participantsTabCount = document.getElementById('participantsTabCount');
@@ -761,189 +762,266 @@
     if (uploadProgressStats) {
       uploadProgressStats.textContent = '';
     }
+    if (uploadBatchList) {
+      uploadBatchList.innerHTML = '';
+      uploadBatchList.classList.add('hidden');
+    }
     activeUploadState = null;
   }
 
-  async function uploadFileToRoom(file, { autoPresent = true } = {}) {
-    if (!file || !currentRoomId) {
-      showToast('Join a room first before uploading.', 'error');
+  function renderUploadBatchList(batchState) {
+    if (!uploadBatchList) return;
+    if (batchState.items.length <= 1) {
+      uploadBatchList.classList.add('hidden');
       return;
     }
+    uploadBatchList.classList.remove('hidden');
+    uploadBatchList.innerHTML = '';
 
-    if (activeUploadState) {
-      showToast('An upload is already in progress. Cancel it first to start another.', 'error');
-      return;
+    for (const item of batchState.items) {
+      const li = document.createElement('li');
+      li.className = 'upload-batch-item';
+      const pct = item.file.size > 0 ? Math.min(100, Math.round((item.loadedBytes / item.file.size) * 100)) : 0;
+      let statusLabel = `${pct}%`;
+      let statusClass = '';
+      if (item.status === 'queued') statusLabel = 'Queued';
+      else if (item.status === 'finalizing') statusLabel = 'Saving...';
+      else if (item.status === 'done') {
+        statusLabel = 'Done ✓';
+        statusClass = 'done';
+      } else if (item.status === 'error') {
+        statusLabel = 'Failed';
+        statusClass = 'error';
+      } else if (item.status === 'cancelled') {
+        statusLabel = 'Cancelled';
+        statusClass = 'error';
+      }
+
+      li.innerHTML = `
+        <span class="upload-batch-item-name" title="${escapeHTML(item.file.name)}">${escapeHTML(item.file.name)}</span>
+        <span class="upload-batch-item-status ${statusClass}">${statusLabel}</span>
+      `;
+      item.statusEl = li.querySelector('.upload-batch-item-status');
+      uploadBatchList.appendChild(li);
+    }
+  }
+
+  function refreshBatchUI(batchState) {
+    if (batchState.cancelled) return;
+    let totalLoaded = 0;
+    let doneCount = 0;
+    for (const item of batchState.items) {
+      totalLoaded += item.loadedBytes;
+      if (item.status === 'done') doneCount++;
+      if (item.statusEl) {
+        const pct = item.file.size > 0 ? Math.min(100, Math.round((item.loadedBytes / item.file.size) * 100)) : 0;
+        item.statusEl.className = 'upload-batch-item-status';
+        if (item.status === 'queued') item.statusEl.textContent = 'Queued';
+        else if (item.status === 'finalizing') item.statusEl.textContent = 'Saving...';
+        else if (item.status === 'done') {
+          item.statusEl.textContent = 'Done ✓';
+          item.statusEl.classList.add('done');
+        } else if (item.status === 'error') {
+          item.statusEl.textContent = 'Failed';
+          item.statusEl.classList.add('error');
+        } else if (item.status === 'cancelled') {
+          item.statusEl.textContent = 'Cancelled';
+          item.statusEl.classList.add('error');
+        } else {
+          item.statusEl.textContent = `${pct}%`;
+        }
+      }
     }
 
-    // Open Media tab so user immediately sees upload progress, speed, and ETA
-    if (tabBtnMedia) tabBtnMedia.click();
+    const label = batchState.items.length === 1
+      ? batchState.items[0].file.name
+      : `Uploading ${batchState.items.length} files (${doneCount}/${batchState.items.length} done)`;
 
-    const startTime = Date.now();
-    const state = {
-      cancelled: false,
-      uploadId: null,
-      roomId: currentRoomId,
-      xhrs: new Set()
-    };
-    activeUploadState = state;
-    updateUploadProgressUI({ fileName: file.name, loadedBytes: 0, totalBytes: file.size, startTime });
+    updateUploadProgressUI({
+      fileName: label,
+      loadedBytes: totalLoaded,
+      totalBytes: batchState.totalBytes,
+      startTime: batchState.startTime
+    });
+  }
 
-    // For tiny files <= 2 MB, single direct POST is fastest (1 round-trip)
+  async function uploadSingleItem(batchState, item, { chunkConcurrency = 3, shouldAutoPresentFn }) {
+    const { file } = item;
+    item.status = 'uploading';
+    refreshBatchUI(batchState);
+
     const CHUNK_THRESHOLD = 2 * 1024 * 1024;
     if (file.size <= CHUNK_THRESHOLD) {
-      const formData = new FormData();
-      formData.append('file', file);
-      formData.append('uploaderId', UserStorage.getUserId());
-      formData.append('uploaderName', UserStorage.getSavedUsername() || 'Member');
-      formData.append('autoPresent', autoPresent ? 'true' : 'false');
-
-      const xhr = new XMLHttpRequest();
-      state.xhrs.add(xhr);
-      xhr.open('POST', `/api/rooms/${encodeURIComponent(currentRoomId)}/upload`);
-      xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable && !state.cancelled) {
-          updateUploadProgressUI({ fileName: file.name, loadedBytes: e.loaded, totalBytes: e.total, startTime });
-        }
-      };
-      xhr.onload = () => {
-        hideUploadProgressUI();
-        if (state.cancelled) return;
-        try {
-          const data = JSON.parse(xhr.responseText);
-          if (xhr.status >= 200 && xhr.status < 300 && data.success) {
-            showToast(`Uploaded ${file.name}!`, 'success');
-          } else {
-            showToast(data.error || 'Upload failed.', 'error');
-          }
-        } catch (err) {
-          showToast('Upload failed.', 'error');
-        }
-      };
-      xhr.onerror = () => {
-        hideUploadProgressUI();
-        if (!state.cancelled) showToast('Network error while uploading file.', 'error');
-      };
-      xhr.send(formData);
-      return;
-    }
-
-    // Parallel Binary Chunked Upload for large files (4 concurrent streams + auto-retry)
-    try {
-      const chunkSize = file.size > 100 * 1024 * 1024 ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
-      const totalChunks = Math.ceil(file.size / chunkSize);
-      const concurrency = Math.min(4, totalChunks);
-
-      const initRes = await fetch(`/api/rooms/${encodeURIComponent(state.roomId)}/upload/init`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fileName: file.name,
-          fileSize: file.size,
-          mimeType: file.type || 'application/octet-stream',
-          totalChunks,
-          uploaderId: UserStorage.getUserId(),
-          uploaderName: UserStorage.getSavedUsername() || 'Member',
-          autoPresent
-        })
-      });
-
-      const initData = await initRes.json();
-      if (!initRes.ok || !initData.success) {
-        throw new Error(initData.error || 'Could not initialize chunked upload.');
-      }
-      state.uploadId = initData.uploadId;
-
-      if (state.cancelled) {
-        await fetch(`/api/rooms/${encodeURIComponent(state.roomId)}/upload/${encodeURIComponent(state.uploadId)}`, { method: 'DELETE' }).catch(() => {});
-        hideUploadProgressUI();
-        return;
-      }
-
-      const chunkBytesLoaded = new Array(totalChunks).fill(0);
-      let nextIndex = 0;
-
-      const refreshBytesUI = () => {
-        if (state.cancelled) return;
-        let sum = 0;
-        for (let i = 0; i < totalChunks; i++) sum += chunkBytesLoaded[i];
-        updateUploadProgressUI({ fileName: file.name, loadedBytes: sum, totalBytes: file.size, startTime });
-      };
-
-      const sendChunk = (chunkIdx) => new Promise((resolve, reject) => {
-        if (state.cancelled) return reject(new Error('CANCELLED'));
-        const start = chunkIdx * chunkSize;
-        const end = Math.min(file.size, start + chunkSize);
-        const blobSlice = file.slice(start, end);
+      return new Promise((resolve, reject) => {
+        if (batchState.cancelled) return reject(new Error('CANCELLED'));
+        const formData = new FormData();
+        formData.append('file', file);
+        formData.append('uploaderId', UserStorage.getUserId());
+        formData.append('uploaderName', UserStorage.getSavedUsername() || 'Member');
+        formData.append('autoPresent', 'false');
 
         const xhr = new XMLHttpRequest();
-        state.xhrs.add(xhr);
-        xhr.open('PUT', `/api/rooms/${encodeURIComponent(state.roomId)}/upload/${encodeURIComponent(state.uploadId)}/chunk/${chunkIdx}`);
-        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-
+        batchState.xhrs.add(xhr);
+        xhr.open('POST', `/api/rooms/${encodeURIComponent(batchState.roomId)}/upload`);
         xhr.upload.onprogress = (e) => {
-          if (e.lengthComputable && !state.cancelled) {
-            chunkBytesLoaded[chunkIdx] = e.loaded;
-            refreshBytesUI();
+          if (e.lengthComputable && !batchState.cancelled) {
+            item.loadedBytes = Math.min(file.size, e.loaded);
+            refreshBatchUI(batchState);
           }
         };
-
         xhr.onload = () => {
-          state.xhrs.delete(xhr);
-          if (xhr.status >= 200 && xhr.status < 300) {
-            chunkBytesLoaded[chunkIdx] = end - start;
-            refreshBytesUI();
-            resolve();
-          } else {
-            reject(new Error(`Chunk ${chunkIdx} failed (${xhr.status})`));
+          batchState.xhrs.delete(xhr);
+          if (batchState.cancelled) return reject(new Error('CANCELLED'));
+          try {
+            const data = JSON.parse(xhr.responseText);
+            if (xhr.status >= 200 && xhr.status < 300 && data.success) {
+              item.loadedBytes = file.size;
+              item.status = 'done';
+              refreshBatchUI(batchState);
+              if (shouldAutoPresentFn() && socket && currentRoomId) {
+                socket.emit('media:present', { mediaId: data.media.id });
+              }
+              resolve(data.media);
+            } else {
+              item.status = 'error';
+              refreshBatchUI(batchState);
+              reject(new Error(data.error || `Failed ${file.name}`));
+            }
+          } catch (err) {
+            item.status = 'error';
+            refreshBatchUI(batchState);
+            reject(new Error(`Failed ${file.name}`));
           }
         };
-
         xhr.onerror = () => {
-          state.xhrs.delete(xhr);
-          reject(new Error(`Network error on chunk ${chunkIdx}`));
+          batchState.xhrs.delete(xhr);
+          item.status = 'error';
+          refreshBatchUI(batchState);
+          reject(new Error(`Network error on ${file.name}`));
         };
-
         xhr.onabort = () => {
-          state.xhrs.delete(xhr);
+          batchState.xhrs.delete(xhr);
+          item.status = 'cancelled';
           reject(new Error('CANCELLED'));
         };
-
-        xhr.send(blobSlice);
+        xhr.send(formData);
       });
+    }
 
-      const worker = async () => {
-        while (!state.cancelled) {
-          const idx = nextIndex++;
-          if (idx >= totalChunks) return;
+    // Parallel Binary Chunked Upload for large files
+    const chunkSize = file.size > 100 * 1024 * 1024 ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+    const totalChunks = Math.ceil(file.size / chunkSize);
+    const concurrency = Math.min(chunkConcurrency, totalChunks);
 
-          let attempt = 0;
-          while (attempt < 3) {
-            try {
-              await sendChunk(idx);
-              break;
-            } catch (err) {
-              if (state.cancelled || err.message === 'CANCELLED') throw err;
-              attempt++;
-              chunkBytesLoaded[idx] = 0;
-              if (attempt >= 3) throw err;
-              await new Promise((r) => setTimeout(r, 400 * attempt));
-            }
-          }
+    const initRes = await fetch(`/api/rooms/${encodeURIComponent(batchState.roomId)}/upload/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileName: file.name,
+        fileSize: file.size,
+        mimeType: file.type || 'application/octet-stream',
+        totalChunks,
+        uploaderId: UserStorage.getUserId(),
+        uploaderName: UserStorage.getSavedUsername() || 'Member',
+        autoPresent: false
+      })
+    });
+
+    const initData = await initRes.json();
+    if (!initRes.ok || !initData.success) {
+      item.status = 'error';
+      refreshBatchUI(batchState);
+      throw new Error(initData.error || 'Could not initialize chunked upload.');
+    }
+    item.uploadId = initData.uploadId;
+    batchState.uploadIds.add(initData.uploadId);
+
+    if (batchState.cancelled) {
+      throw new Error('CANCELLED');
+    }
+
+    const chunkBytesLoaded = new Array(totalChunks).fill(0);
+    let nextIndex = 0;
+
+    const updateItemBytes = () => {
+      if (batchState.cancelled) return;
+      let sum = 0;
+      for (let i = 0; i < totalChunks; i++) sum += chunkBytesLoaded[i];
+      item.loadedBytes = Math.min(file.size, sum);
+      refreshBatchUI(batchState);
+    };
+
+    const sendChunk = (chunkIdx) => new Promise((resolve, reject) => {
+      if (batchState.cancelled) return reject(new Error('CANCELLED'));
+      const start = chunkIdx * chunkSize;
+      const end = Math.min(file.size, start + chunkSize);
+      const blobSlice = file.slice(start, end);
+
+      const xhr = new XMLHttpRequest();
+      batchState.xhrs.add(xhr);
+      xhr.open('PUT', `/api/rooms/${encodeURIComponent(batchState.roomId)}/upload/${encodeURIComponent(item.uploadId)}/chunk/${chunkIdx}`);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && !batchState.cancelled) {
+          chunkBytesLoaded[chunkIdx] = e.loaded;
+          updateItemBytes();
         }
       };
 
-      await Promise.all(Array.from({ length: concurrency }, () => worker()));
-      if (state.cancelled) return;
+      xhr.onload = () => {
+        batchState.xhrs.delete(xhr);
+        if (xhr.status >= 200 && xhr.status < 300) {
+          chunkBytesLoaded[chunkIdx] = end - start;
+          updateItemBytes();
+          resolve();
+        } else {
+          reject(new Error(`Chunk ${chunkIdx} failed (${xhr.status})`));
+        }
+      };
 
-      updateUploadProgressUI({
-        fileName: file.name,
-        loadedBytes: file.size,
-        totalBytes: file.size,
-        startTime,
-        statusText: 'Finalizing file on server...'
-      });
+      xhr.onerror = () => {
+        batchState.xhrs.delete(xhr);
+        reject(new Error(`Network error on chunk ${chunkIdx}`));
+      };
 
-      const completeRes = await fetch(`/api/rooms/${encodeURIComponent(state.roomId)}/upload/${encodeURIComponent(state.uploadId)}/complete`, {
+      xhr.onabort = () => {
+        batchState.xhrs.delete(xhr);
+        reject(new Error('CANCELLED'));
+      };
+
+      xhr.send(blobSlice);
+    });
+
+    const chunkWorker = async () => {
+      while (!batchState.cancelled) {
+        const idx = nextIndex++;
+        if (idx >= totalChunks) return;
+
+        let attempt = 0;
+        while (attempt < 3) {
+          try {
+            await sendChunk(idx);
+            break;
+          } catch (err) {
+            if (batchState.cancelled || err.message === 'CANCELLED') throw err;
+            attempt++;
+            chunkBytesLoaded[idx] = 0;
+            if (attempt >= 3) throw err;
+            await new Promise((r) => setTimeout(r, 350 * attempt));
+          }
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, () => chunkWorker()));
+      if (batchState.cancelled) throw new Error('CANCELLED');
+
+      item.status = 'finalizing';
+      refreshBatchUI(batchState);
+
+      const completeRes = await fetch(`/api/rooms/${encodeURIComponent(batchState.roomId)}/upload/${encodeURIComponent(item.uploadId)}/complete`, {
         method: 'POST'
       });
       const completeData = await completeRes.json();
@@ -951,21 +1029,128 @@
         throw new Error(completeData.error || 'Failed to finalize file.');
       }
 
-      hideUploadProgressUI();
-      showToast(`Uploaded ${file.name}!`, 'success');
-    } catch (err) {
-      const wasCancelled = state.cancelled || err.message === 'CANCELLED';
-      if (state.uploadId && wasCancelled) {
-        fetch(`/api/rooms/${encodeURIComponent(state.roomId)}/upload/${encodeURIComponent(state.uploadId)}`, { method: 'DELETE' }).catch(() => {});
+      batchState.uploadIds.delete(item.uploadId);
+      item.loadedBytes = file.size;
+      item.status = 'done';
+      refreshBatchUI(batchState);
+
+      if (shouldAutoPresentFn() && socket && currentRoomId) {
+        socket.emit('media:present', { mediaId: completeData.media.id });
       }
-      hideUploadProgressUI();
-      if (wasCancelled) {
-        showToast('Upload cancelled.', 'info');
-      } else {
-        console.error('[Upload] Parallel chunk upload error:', err);
-        showToast(err.message || 'Upload failed.', 'error');
+      return completeData.media;
+    } catch (err) {
+      if (item.uploadId) {
+        fetch(`/api/rooms/${encodeURIComponent(batchState.roomId)}/upload/${encodeURIComponent(item.uploadId)}`, { method: 'DELETE' }).catch(() => {});
+        batchState.uploadIds.delete(item.uploadId);
+      }
+      item.status = batchState.cancelled || err.message === 'CANCELLED' ? 'cancelled' : 'error';
+      refreshBatchUI(batchState);
+      throw err;
+    }
+  }
+
+  async function uploadFilesBatch(fileList, { autoPresentFirst = true } = {}) {
+    const files = Array.from(fileList || []).filter(Boolean);
+    if (files.length === 0) return;
+
+    if (!currentRoomId) {
+      showToast('Join a room first before uploading.', 'error');
+      return;
+    }
+
+    if (activeUploadState) {
+      showToast('An upload batch is already running. Cancel it first or wait for it to finish.', 'error');
+      return;
+    }
+
+    if (tabBtnMedia) tabBtnMedia.click();
+
+    const totalBytes = files.reduce((acc, f) => acc + (f.size || 0), 0);
+    const batchState = {
+      cancelled: false,
+      roomId: currentRoomId,
+      startTime: Date.now(),
+      totalBytes,
+      xhrs: new Set(),
+      uploadIds: new Set(),
+      items: files.map((file) => ({
+        file,
+        loadedBytes: 0,
+        status: 'queued',
+        uploadId: null,
+        statusEl: null
+      }))
+    };
+    activeUploadState = batchState;
+    renderUploadBatchList(batchState);
+    refreshBatchUI(batchState);
+
+    let presentedOne = false;
+    const shouldAutoPresentFn = () => {
+      if (!autoPresentFirst || presentedOne) return false;
+      if (currentActiveMedia || ScreenShareManager.isBroadcasting || ScreenShareManager.currentSharerSocketId) {
+        return false;
+      }
+      presentedOne = true;
+      return true;
+    };
+
+    // Saturate network with up to 6 total streams:
+    // - All small files (<=2MB): 4 concurrent files
+    // - Large/mixed files: 2 concurrent files x 3 chunk streams each = 6 parallel streams
+    const hasLargeFiles = files.some((f) => f.size > 2 * 1024 * 1024);
+    const maxConcurrentFiles = hasLargeFiles ? Math.min(2, files.length) : Math.min(4, files.length);
+    const chunkConcurrency = maxConcurrentFiles > 1 ? 3 : 4;
+
+    let nextFileIdx = 0;
+    let successCount = 0;
+    let failCount = 0;
+
+    const fileWorker = async () => {
+      while (!batchState.cancelled) {
+        const idx = nextFileIdx++;
+        if (idx >= batchState.items.length) return;
+        const item = batchState.items[idx];
+        try {
+          await uploadSingleItem(batchState, item, { chunkConcurrency, shouldAutoPresentFn });
+          successCount++;
+        } catch (err) {
+          if (batchState.cancelled || err.message === 'CANCELLED') return;
+          failCount++;
+          console.error(`[Upload] Error uploading ${item.file.name}:`, err);
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: maxConcurrentFiles }, () => fileWorker()));
+
+    const wasCancelled = batchState.cancelled;
+    if (wasCancelled) {
+      for (const uid of batchState.uploadIds) {
+        fetch(`/api/rooms/${encodeURIComponent(batchState.roomId)}/upload/${encodeURIComponent(uid)}`, { method: 'DELETE' }).catch(() => {});
       }
     }
+
+    hideUploadProgressUI();
+
+    if (wasCancelled) {
+      showToast('Uploads cancelled.', 'info');
+    } else if (failCount === 0) {
+      showToast(
+        successCount === 1
+          ? `Uploaded ${files[0].name}!`
+          : `All ${successCount} media files uploaded fast!`,
+        'success'
+      );
+    } else if (successCount > 0) {
+      showToast(`Uploaded ${successCount} file(s), ${failCount} failed.`, 'info');
+    } else {
+      showToast('Upload failed.', 'error');
+    }
+  }
+
+  function uploadFileToRoom(file, { autoPresent = true } = {}) {
+    return uploadFilesBatch([file], { autoPresentFirst: autoPresent });
   }
 
   function showVideoCodecFallback(fileName, downloadUrl) {
@@ -1640,9 +1825,9 @@
 
     if (roomFileInput) {
       roomFileInput.addEventListener('change', (e) => {
-        const file = e.target.files && e.target.files[0];
-        if (file) {
-          uploadFileToRoom(file, { autoPresent: true });
+        const files = e.target.files ? Array.from(e.target.files) : [];
+        if (files.length > 0) {
+          uploadFilesBatch(files, { autoPresentFirst: true });
         }
         roomFileInput.value = '';
       });
@@ -1678,9 +1863,9 @@
         e.preventDefault();
         dragDepth = 0;
         stageDropOverlay.classList.add('hidden');
-        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-        if (file && currentRoomId) {
-          uploadFileToRoom(file, { autoPresent: true });
+        const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+        if (files.length > 0 && currentRoomId) {
+          uploadFilesBatch(files, { autoPresentFirst: true });
         }
       });
     }
