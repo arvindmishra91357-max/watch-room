@@ -544,6 +544,40 @@
     }
   }
 
+  let mseRelayState = null;
+
+  function resetMsePlayer() {
+    if (!mseRelayState) return;
+    mseRelayState.disposed = true;
+    mseRelayState.queue = [];
+    if (mseRelayState.objectUrl) {
+      try { URL.revokeObjectURL(mseRelayState.objectUrl); } catch (e) {}
+    }
+    if (mseRelayState.mediaSource && mseRelayState.mediaSource.readyState === 'open') {
+      try { mseRelayState.mediaSource.endOfStream(); } catch (e) {}
+    }
+    mseRelayState = null;
+  }
+
+  function playViewerVideoWithAutoplayFallback() {
+    const playPromise = mainScreenVideo.play();
+    if (playPromise !== undefined) {
+      playPromise.catch((err) => {
+        if (err && err.name === 'AbortError') return;
+        console.warn('[Video] Browser autoplay policy blocked unmuted video. Falling back to muted playback:', err);
+        mainScreenVideo.muted = true;
+        audioIconOn.classList.add('hidden');
+        audioIconMuted.classList.remove('hidden');
+        mainScreenVideo.play().then(() => {
+          showToast('Stream is playing muted. Click speaker icon to unmute.', 'info');
+        }).catch((e) => {
+          if (e && e.name === 'AbortError') return;
+          console.error('[Video] Playback failed completely:', e);
+        });
+      });
+    }
+  }
+
   function setupWebRTC(sock) {
     let activeSharerLabel = 'Presenter';
     let pendingRelayPayload = null;
@@ -552,7 +586,11 @@
     const markRemoteVideoReady = () => {
       if (isSharingLocalScreen) return;
       if (mainScreenVideo.videoWidth > 0 && mainScreenVideo.videoHeight > 0) {
-        ScreenShareManager.notifyVideoFrameReceived();
+        if (mainScreenVideo.srcObject) {
+          // Real P2P WebRTC stream is rendering: switch off any active relay cleanly
+          resetMsePlayer();
+          ScreenShareManager.notifyVideoFrameReceived();
+        }
         if (relayScreenCanvas) {
           relayScreenCanvas.classList.add('hidden');
         }
@@ -612,6 +650,8 @@
           streamChanged = true;
         }
         if (streamChanged) {
+          resetMsePlayer();
+          mainScreenVideo.removeAttribute('src');
           mainScreenVideo.srcObject = stream;
         }
         if (relayScreenCanvas) {
@@ -653,29 +693,103 @@
             mainScreenVideo.play().catch(e => console.warn('[Video] Presenter play warning:', e));
           }
         } else if (streamChanged || mainScreenVideo.paused) {
-          // Viewer stream playback with autoplay policy fallback
-          const playPromise = mainScreenVideo.play();
-          if (playPromise !== undefined) {
-            playPromise.catch((err) => {
-              if (err && err.name === 'AbortError') return;
-              console.warn('[Video] Browser autoplay policy blocked unmuted video. Falling back to muted playback:', err);
-              mainScreenVideo.muted = true;
-              audioIconOn.classList.add('hidden');
-              audioIconMuted.classList.remove('hidden');
-              mainScreenVideo.play().then(() => {
-                showToast('Stream is playing muted. Click speaker icon to unmute.', 'info');
-              }).catch((e) => {
-                if (e && e.name === 'AbortError') return;
-                console.error('[Video] Playback failed completely:', e);
-              });
-            });
-          }
+          playViewerVideoWithAutoplayFallback();
         }
       },
       onRelayStatus: (sharerName) => {
         activeSharerLabel = sharerName || 'Presenter';
         presenterOverlay.classList.remove('hidden');
         presenterOverlayText.textContent = `Switching to relay stream for ${activeSharerLabel}...`;
+      },
+      onMseRelayChunk: ({ fromSocketId, mimeType, chunk, sharerName }) => {
+        if (isSharingLocalScreen || !chunk) return;
+        activeSharerLabel = sharerName || activeSharerLabel || 'Presenter';
+
+        if (!mseRelayState || mseRelayState.mimeType !== mimeType || mseRelayState.sharerId !== fromSocketId) {
+          resetMsePlayer();
+
+          const ms = new MediaSource();
+          const url = URL.createObjectURL(ms);
+          const state = {
+            disposed: false,
+            sharerId: fromSocketId,
+            mimeType,
+            mediaSource: ms,
+            sourceBuffer: null,
+            objectUrl: url,
+            queue: [],
+            appending: false
+          };
+          mseRelayState = state;
+
+          const pumpQueue = () => {
+            if (state.disposed || state.appending || !state.sourceBuffer || state.sourceBuffer.updating) return;
+            if (state.queue.length === 0) return;
+            state.appending = true;
+            try {
+              const nextBuf = state.queue.shift();
+              state.sourceBuffer.appendBuffer(nextBuf);
+            } catch (err) {
+              state.appending = false;
+              console.warn('[MSE] appendBuffer warning:', err);
+            }
+          };
+          state.pump = pumpQueue;
+
+          ms.addEventListener('sourceopen', () => {
+            if (state.disposed) return;
+            try {
+              const sb = ms.addSourceBuffer(mimeType);
+              sb.mode = 'sequence';
+              state.sourceBuffer = sb;
+
+              sb.addEventListener('updateend', () => {
+                state.appending = false;
+                if (state.disposed) return;
+
+                // Keep live edge tight (< 0.35s latency) and trim old buffer
+                try {
+                  if (mainScreenVideo.buffered && mainScreenVideo.buffered.length > 0) {
+                    const end = mainScreenVideo.buffered.end(mainScreenVideo.buffered.length - 1);
+                    const start = mainScreenVideo.buffered.start(0);
+                    if (end - mainScreenVideo.currentTime > 0.45) {
+                      mainScreenVideo.currentTime = Math.max(0, end - 0.1);
+                    }
+                    if (mainScreenVideo.currentTime - start > 12 && !sb.updating) {
+                      sb.remove(start, mainScreenVideo.currentTime - 8);
+                      return;
+                    }
+                  }
+                } catch (e) {}
+
+                pumpQueue();
+              });
+
+              pumpQueue();
+            } catch (err) {
+              console.warn('[MSE] SourceBuffer init failed:', err);
+              resetMsePlayer();
+            }
+          }, { once: true });
+
+          mainScreenVideo.srcObject = null;
+          mainScreenVideo.src = url;
+          if (relayScreenCanvas) relayScreenCanvas.classList.add('hidden');
+          mainScreenVideo.classList.remove('hidden');
+          noStreamPlaceholder.classList.add('hidden');
+          videoFloatingControls.classList.remove('hidden');
+          if (btnReconnectStream) btnReconnectStream.classList.remove('hidden');
+          sharingLiveBadge.classList.remove('hidden');
+          presenterOverlay.classList.remove('hidden');
+          presenterOverlayText.textContent = `${activeSharerLabel} is sharing their screen`;
+          playViewerVideoWithAutoplayFallback();
+        }
+
+        if (mseRelayState && !mseRelayState.disposed) {
+          const buf = chunk instanceof ArrayBuffer ? new Uint8Array(chunk) : chunk;
+          mseRelayState.queue.push(buf);
+          if (mseRelayState.pump) mseRelayState.pump();
+        }
       },
       onRelayFrame: (payload) => {
         if (!relayScreenCanvas || isSharingLocalScreen) return;
@@ -761,7 +875,10 @@
 
   function handleScreenInactive() {
     isSharingLocalScreen = false;
+    resetMsePlayer();
     mainScreenVideo.srcObject = null;
+    mainScreenVideo.removeAttribute('src');
+    mainScreenVideo.load();
     mainScreenVideo.muted = false;
     audioIconOn.classList.remove('hidden');
     audioIconMuted.classList.add('hidden');
