@@ -371,9 +371,9 @@
         let stream = null;
         const videoConstraints = {
           cursor: 'always',
-          width: { max: 1920 },
-          height: { max: 1080 },
-          frameRate: { ideal: 30, max: 30 }
+          width: { max: 1280 },
+          height: { max: 720 },
+          frameRate: { ideal: 24, max: 30 }
         };
 
         try {
@@ -502,8 +502,8 @@
         throw new Error('Instant video stream capture is not supported in this browser. Use Fast Upload instead.');
       }
 
-      // Cap capture to 25 FPS to prevent encoder bufferbloat and frame lag on high-FPS movies
-      const stream = captureFn.call(videoEl, 25);
+      // Cap capture to 24 FPS to prevent encoder bufferbloat and frame lag on high-FPS movies
+      const stream = captureFn.call(videoEl, 24);
       if (stream && stream.getVideoTracks().length === 0) {
         await new Promise((resolve) => {
           let checks = 0;
@@ -625,6 +625,16 @@
      * Presenter-side pipelined RTT-adaptive JPEG relay loop (window = 2 in-flight frames)
      * Uses SIMD libjpeg-turbo (~5ms encode) instead of slow software WebP (~40ms encode).
      */
+    reconnectStream() {
+      if (this.isBroadcasting || !this.currentSharerSocketId) return;
+      this.hasRenderedRemoteVideo = false;
+      if (this.isRelayActive && this.socket) {
+        this.socket.emit('screen:stop-relay', { sharerSocketId: this.currentSharerSocketId });
+      }
+      this.isRelayActive = false;
+      this.ensureViewerStream({ socketId: this.currentSharerSocketId, userName: this.currentSharerName }, { delayMs: 50 });
+    }
+
     startRelayLoop() {
       if (this.relayVideoEl || !this.localStream || typeof document === 'undefined') return;
 
@@ -636,8 +646,14 @@
       videoEl.play().catch(() => {});
 
       const canvasEl = document.createElement('canvas');
+      const probeCanvas = document.createElement('canvas');
+      probeCanvas.width = 16;
+      probeCanvas.height = 9;
       this.relayVideoEl = videoEl;
       this.relayCanvasEl = canvasEl;
+      this.relayProbeCanvas = probeCanvas;
+      this.lastRelayProbeSig = null;
+      this.lastRelaySentAt = 0;
       this.lastRelayEncodeAt = 0;
 
       videoEl.onloadeddata = () => this.scheduleNextRelayTick(0);
@@ -672,36 +688,38 @@
       }
 
       const now = Date.now();
-      const readyViewers = [];
       let avgRtt = 0;
-      const maxInFlight = 2; // Pipelined window of 2 frames doubles throughput on WAN links
-
-      for (const [viewerId, meta] of this.relayViewers.entries()) {
-        // Expire stale in-flight entries older than 600ms
-        meta.inFlightTimestamps = meta.inFlightTimestamps.filter((ts) => now - ts < 600);
-        if (meta.inFlightTimestamps.length < maxInFlight) {
-          readyViewers.push(viewerId);
-        }
-        avgRtt += meta.rttMs || 90;
+      for (const [, meta] of this.relayViewers.entries()) {
+        avgRtt += meta.rttMs || 120;
       }
       avgRtt = avgRtt / Math.max(1, this.relayViewers.size);
 
-      // Adaptive resolution, JPEG quality, and pacing based on live RTT
-      let maxW = 854;
-      let quality = 0.58;
-      let minGapMs = 45; // ~22 FPS target
-      if (avgRtt < 100) {
-        maxW = 960;
-        quality = 0.65;
-        minGapMs = 38; // ~26 FPS on fast connections
-      } else if (avgRtt > 220) {
-        maxW = 640;
-        quality = 0.48;
-        minGapMs = 80; // ~12 FPS on slower networks
+      // Keep 1 frame in-flight over WAN/Render to eliminate TCP bufferbloat lag; 2 only on fast LAN
+      const maxInFlight = avgRtt < 75 ? 2 : 1;
+      const readyViewers = [];
+      for (const [viewerId, meta] of this.relayViewers.entries()) {
+        meta.inFlightTimestamps = meta.inFlightTimestamps.filter((ts) => now - ts < 550);
+        if (meta.inFlightTimestamps.length < maxInFlight) {
+          readyViewers.push(viewerId);
+        }
+      }
+
+      // Lean adaptive resolution & JPEG quality tuned for smooth motion on mobile & Render
+      let maxW = 720;
+      let quality = 0.48;
+      let minGapMs = 62; // ~16 FPS smooth without saturating Render/4G
+      if (avgRtt < 80) {
+        maxW = 854;
+        quality = 0.56;
+        minGapMs = 48; // ~20 FPS on fast links
+      } else if (avgRtt > 200) {
+        maxW = 560;
+        quality = 0.40;
+        minGapMs = 95; // ~10 FPS on high-latency links
       }
 
       if (readyViewers.length === 0) {
-        this.scheduleNextRelayTick(45);
+        this.scheduleNextRelayTick(40);
         return;
       }
 
@@ -710,6 +728,29 @@
         this.scheduleNextRelayTick(minGapMs - sinceLast);
         return;
       }
+
+      // Skip encoding identical static frames (saves ~70% bandwidth when paused/reading)
+      if (this.relayProbeCanvas && now - (this.lastRelaySentAt || 0) < 750) {
+        try {
+          const pCtx = this.relayProbeCanvas.getContext('2d', { willReadFrequently: true });
+          pCtx.drawImage(videoEl, 0, 0, 16, 9);
+          const pData = pCtx.getImageData(0, 0, 16, 9).data;
+          let diff = 0;
+          if (this.lastRelayProbeSig) {
+            for (let i = 0; i < pData.length; i += 12) {
+              diff += Math.abs(pData[i] - this.lastRelayProbeSig[i]) + Math.abs(pData[i + 1] - this.lastRelayProbeSig[i + 1]);
+              if (diff > 32) break;
+            }
+            if (diff <= 32) {
+              this.scheduleNextRelayTick(65);
+              return;
+            }
+          }
+          this.lastRelayProbeSig = new Uint8Array(pData);
+        } catch (e) {}
+      }
+
+      this.lastRelaySentAt = now;
 
       const scale = videoEl.videoWidth > maxW ? maxW / videoEl.videoWidth : 1;
       const targetW = Math.max(2, Math.round(videoEl.videoWidth * scale));
@@ -770,6 +811,8 @@
         this.relayVideoEl = null;
       }
       this.relayCanvasEl = null;
+      this.relayProbeCanvas = null;
+      this.lastRelayProbeSig = null;
     }
 
     /**
@@ -836,11 +879,11 @@
               if (!params.encodings || params.encodings.length === 0) {
                 params.encodings = [{}];
               }
-              params.encodings[0].maxBitrate = 2200000;
-              params.encodings[0].maxFramerate = 30;
+              params.encodings[0].maxBitrate = 1800000;
+              params.encodings[0].maxFramerate = 24;
               if (this.broadcastMode === 'media') {
-                // Keep movie streams crisp without overwhelming low-upload connections
-                params.encodings[0].maxBitrate = 1800000;
+                // Keep movie streams smooth without choking mobile/broadband upload links
+                params.encodings[0].maxBitrate = 1400000;
               }
               sender.setParameters(params).catch(() => {});
             } catch (e) {}

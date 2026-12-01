@@ -18,6 +18,8 @@
   let activeUploadState = null;
   let localInstantMovieUrl = null;
   let isLocalInstantMovie = false;
+  let bigScreenChatMinimized = false;
+  let bigScreenUnreadCount = 0;
 
   // DOM Elements - Global & Header
   const lobbyView = document.getElementById('lobbyView');
@@ -95,6 +97,14 @@
   const theaterIconRestore = document.getElementById('theaterIconRestore');
   const btnFloatingChatPill = document.getElementById('btnFloatingChatPill');
   const floatingChatBadge = document.getElementById('floatingChatBadge');
+  const floatingChatDot = document.getElementById('floatingChatDot');
+  const bigScreenChatOverlay = document.getElementById('bigScreenChatOverlay');
+  const bigScreenChatFeed = document.getElementById('bigScreenChatFeed');
+  const bigScreenChatForm = document.getElementById('bigScreenChatForm');
+  const bigScreenChatInput = document.getElementById('bigScreenChatInput');
+  const btnMinimizeBigChat = document.getElementById('btnMinimizeBigChat');
+  const btnRestoreFromBigChat = document.getElementById('btnRestoreFromBigChat');
+  const btnReconnectStream = document.getElementById('btnReconnectStream');
   const btnTogglePip = document.getElementById('btnTogglePip');
   const btnToggleAudio = document.getElementById('btnToggleAudio');
   const audioIconOn = document.getElementById('audioIconOn');
@@ -356,6 +366,12 @@
 
       // Load persistent chat history & shared media list
       ChatManager.loadHistory(data.messages);
+      if (bigScreenChatFeed) {
+        bigScreenChatFeed.innerHTML = '';
+        for (const msg of (data.messages || []).slice(-18)) {
+          appendBigScreenChat(msg, false);
+        }
+      }
       roomMediaList = Array.isArray(data.mediaList) ? data.mediaList : [];
       renderMediaFilesList();
 
@@ -448,6 +464,7 @@
     // Chat message received
     socket.on('chat:message', (message) => {
       ChatManager.appendMessage(message);
+      appendBigScreenChat(message, true);
     });
 
     // User renamed
@@ -460,9 +477,77 @@
     return socket;
   }
 
+  function isBigScreenActive() {
+    const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    const isMax = Boolean(stageContainer && stageContainer.classList.contains('mobile-stage-maximized'));
+    return isFs || isMax;
+  }
+
+  function syncBigScreenChatVisibility() {
+    if (!bigScreenChatOverlay || !btnFloatingChatPill) return;
+    if (!isBigScreenActive() || !currentRoomId) {
+      bigScreenChatOverlay.classList.add('hidden');
+      btnFloatingChatPill.classList.add('hidden');
+      return;
+    }
+
+    if (bigScreenChatMinimized) {
+      bigScreenChatOverlay.classList.add('hidden');
+      btnFloatingChatPill.classList.remove('hidden');
+    } else {
+      bigScreenChatOverlay.classList.remove('hidden');
+      btnFloatingChatPill.classList.add('hidden');
+      bigScreenUnreadCount = 0;
+      if (floatingChatBadge) floatingChatBadge.classList.add('hidden');
+      if (floatingChatDot) floatingChatDot.classList.remove('has-unread');
+      if (bigScreenChatFeed) {
+        bigScreenChatFeed.scrollTop = bigScreenChatFeed.scrollHeight;
+      }
+    }
+  }
+
+  function appendBigScreenChat(message, trackUnread = true) {
+    if (!bigScreenChatFeed || !message) return;
+    const isSystem = message.senderId === 'system';
+    const isMe = !isSystem && String(message.senderId) === String(UserStorage.getUserId());
+
+    const row = document.createElement('div');
+    row.className = isSystem ? 'big-chat-msg system' : `big-chat-msg ${isMe ? 'me' : 'other'}`;
+    if (isSystem) {
+      row.textContent = message.text;
+    } else {
+      const sender = document.createElement('span');
+      sender.className = 'big-chat-sender';
+      sender.textContent = `${isMe ? 'You' : message.senderName}: `;
+      const body = document.createElement('span');
+      body.className = 'big-chat-text';
+      body.textContent = message.text;
+      row.appendChild(sender);
+      row.appendChild(body);
+    }
+
+    bigScreenChatFeed.appendChild(row);
+    while (bigScreenChatFeed.children.length > 20) {
+      bigScreenChatFeed.removeChild(bigScreenChatFeed.firstChild);
+    }
+    bigScreenChatFeed.scrollTop = bigScreenChatFeed.scrollHeight;
+
+    if (trackUnread && !isSystem && !isMe && isBigScreenActive() && bigScreenChatMinimized) {
+      bigScreenUnreadCount++;
+      if (floatingChatBadge) {
+        floatingChatBadge.textContent = bigScreenUnreadCount;
+        floatingChatBadge.classList.remove('hidden');
+      }
+      if (floatingChatDot) {
+        floatingChatDot.classList.add('has-unread');
+      }
+    }
+  }
+
   function setupWebRTC(sock) {
     let activeSharerLabel = 'Presenter';
-    let relayDrawVersion = 0;
+    let pendingRelayPayload = null;
+    let isDecodingRelay = false;
 
     const markRemoteVideoReady = () => {
       if (isSharingLocalScreen) return;
@@ -545,8 +630,10 @@
           if (btnSwitchCamera) {
             btnSwitchCamera.classList.toggle('hidden', sharerInfo.mode !== 'camera');
           }
+          if (btnReconnectStream) btnReconnectStream.classList.add('hidden');
         } else {
           if (btnSwitchCamera) btnSwitchCamera.classList.add('hidden');
+          if (btnReconnectStream) btnReconnectStream.classList.remove('hidden');
           if (mainScreenVideo.videoWidth > 0) {
             presenterOverlayText.textContent = `${activeSharerLabel} is sharing their screen`;
             ScreenShareManager.notifyVideoFrameReceived();
@@ -590,54 +677,69 @@
         presenterOverlay.classList.remove('hidden');
         presenterOverlayText.textContent = `Switching to relay stream for ${activeSharerLabel}...`;
       },
-      onRelayFrame: async ({ width, height, mimeType, frame, sharerName }) => {
+      onRelayFrame: (payload) => {
         if (!relayScreenCanvas || isSharingLocalScreen) return;
-        activeSharerLabel = sharerName || activeSharerLabel || 'Presenter';
-        const currentVersion = ++relayDrawVersion;
+        pendingRelayPayload = payload;
+        if (isDecodingRelay) return;
 
-        try {
-          const blob = new Blob([frame], { type: mimeType || 'image/jpeg' });
-          let drawable = null;
-          let objectUrl = null;
+        const drainRelayFrames = async () => {
+          isDecodingRelay = true;
+          try {
+            while (pendingRelayPayload && !isSharingLocalScreen && !ScreenShareManager.hasRenderedRemoteVideo) {
+              const current = pendingRelayPayload;
+              pendingRelayPayload = null;
+              activeSharerLabel = current.sharerName || activeSharerLabel || 'Presenter';
 
-          if (typeof createImageBitmap === 'function') {
-            drawable = await createImageBitmap(blob);
-          } else {
-            objectUrl = URL.createObjectURL(blob);
-            drawable = await new Promise((resolve, reject) => {
-              const img = new Image();
-              img.onload = () => resolve(img);
-              img.onerror = reject;
-              img.src = objectUrl;
-            });
+              const blob = new Blob([current.frame], { type: current.mimeType || 'image/jpeg' });
+              let drawable = null;
+              let objectUrl = null;
+
+              if (typeof createImageBitmap === 'function') {
+                drawable = await createImageBitmap(blob);
+              } else {
+                objectUrl = URL.createObjectURL(blob);
+                drawable = await new Promise((resolve, reject) => {
+                  const img = new Image();
+                  img.onload = () => resolve(img);
+                  img.onerror = reject;
+                  img.src = objectUrl;
+                });
+              }
+
+              // If a newer frame arrived while decoding, drop this one immediately for zero lag
+              if (pendingRelayPayload || ScreenShareManager.hasRenderedRemoteVideo) {
+                if (drawable && typeof drawable.close === 'function') drawable.close();
+                if (objectUrl) URL.revokeObjectURL(objectUrl);
+                continue;
+              }
+
+              if (relayScreenCanvas.width !== current.width || relayScreenCanvas.height !== current.height) {
+                relayScreenCanvas.width = current.width;
+                relayScreenCanvas.height = current.height;
+              }
+              const ctx = relayScreenCanvas.getContext('2d', { alpha: false }) || relayScreenCanvas.getContext('2d');
+              ctx.drawImage(drawable, 0, 0, current.width, current.height);
+
+              if (drawable && typeof drawable.close === 'function') drawable.close();
+              if (objectUrl) URL.revokeObjectURL(objectUrl);
+
+              mainScreenVideo.classList.add('hidden');
+              noStreamPlaceholder.classList.add('hidden');
+              relayScreenCanvas.classList.remove('hidden');
+              videoFloatingControls.classList.remove('hidden');
+              if (btnReconnectStream) btnReconnectStream.classList.remove('hidden');
+              sharingLiveBadge.classList.remove('hidden');
+              presenterOverlay.classList.remove('hidden');
+              presenterOverlayText.textContent = `${activeSharerLabel} is sharing their screen`;
+            }
+          } catch (err) {
+            console.warn('[Relay] Failed to render relay frame:', err);
+          } finally {
+            isDecodingRelay = false;
           }
+        };
 
-          if (currentVersion !== relayDrawVersion || ScreenShareManager.hasRenderedRemoteVideo) {
-            if (drawable && typeof drawable.close === 'function') drawable.close();
-            if (objectUrl) URL.revokeObjectURL(objectUrl);
-            return;
-          }
-
-          if (relayScreenCanvas.width !== width || relayScreenCanvas.height !== height) {
-            relayScreenCanvas.width = width;
-            relayScreenCanvas.height = height;
-          }
-          const ctx = relayScreenCanvas.getContext('2d');
-          ctx.drawImage(drawable, 0, 0, width, height);
-
-          if (drawable && typeof drawable.close === 'function') drawable.close();
-          if (objectUrl) URL.revokeObjectURL(objectUrl);
-
-          mainScreenVideo.classList.add('hidden');
-          noStreamPlaceholder.classList.add('hidden');
-          relayScreenCanvas.classList.remove('hidden');
-          videoFloatingControls.classList.remove('hidden');
-          sharingLiveBadge.classList.remove('hidden');
-          presenterOverlay.classList.remove('hidden');
-          presenterOverlayText.textContent = `${activeSharerLabel} is sharing their screen`;
-        } catch (err) {
-          console.warn('[Relay] Failed to render relay frame:', err);
-        }
+        drainRelayFrames();
       },
       onStreamInactive: () => {
         handleScreenInactive();
@@ -664,6 +766,7 @@
     audioIconOn.classList.remove('hidden');
     audioIconMuted.classList.add('hidden');
     if (btnSwitchCamera) btnSwitchCamera.classList.add('hidden');
+    if (btnReconnectStream) btnReconnectStream.classList.add('hidden');
     mainScreenVideo.classList.add('hidden');
     if (relayScreenCanvas) {
       const ctx = relayScreenCanvas.getContext('2d');
@@ -1504,6 +1607,15 @@
     handleScreenInactive();
     roomMediaList = [];
     renderMediaFilesList();
+    bigScreenChatMinimized = false;
+    bigScreenUnreadCount = 0;
+    if (bigScreenChatFeed) bigScreenChatFeed.innerHTML = '';
+    if (stageContainer) stageContainer.classList.remove('mobile-stage-maximized');
+    if (theaterIconExpand && theaterIconRestore) {
+      theaterIconExpand.classList.remove('hidden');
+      theaterIconRestore.classList.add('hidden');
+    }
+    syncBigScreenChatVisibility();
 
     if (socket) {
       socket.emit('room:leave');
@@ -1998,7 +2110,14 @@
       }, 300);
     });
 
-    // 12. Floating Video Controls & Theater Mode
+    // 12. Floating Video Controls, Theater Mode & Transparent Big-Screen Chat
+    if (btnReconnectStream) {
+      btnReconnectStream.addEventListener('click', () => {
+        ScreenShareManager.reconnectStream();
+        showToast('Resyncing stream...', 'info');
+      });
+    }
+
     if (btnToggleTheater) {
       btnToggleTheater.addEventListener('click', () => {
         if (!stageContainer) return;
@@ -2008,35 +2127,60 @@
             theaterIconExpand.classList.add('hidden');
             theaterIconRestore.classList.remove('hidden');
             btnToggleTheater.title = 'Restore split view';
-            if (btnFloatingChatPill) btnFloatingChatPill.classList.remove('hidden');
           } else {
             theaterIconExpand.classList.remove('hidden');
             theaterIconRestore.classList.add('hidden');
             btnToggleTheater.title = 'Maximize video';
-            if (btnFloatingChatPill) btnFloatingChatPill.classList.add('hidden');
           }
         }
+        syncBigScreenChatVisibility();
       });
     }
 
     if (btnFloatingChatPill) {
       btnFloatingChatPill.addEventListener('click', () => {
-        if (stageContainer) {
+        bigScreenChatMinimized = false;
+        syncBigScreenChatVisibility();
+        if (bigScreenChatInput) bigScreenChatInput.focus();
+      });
+    }
+
+    if (btnMinimizeBigChat) {
+      btnMinimizeBigChat.addEventListener('click', () => {
+        bigScreenChatMinimized = true;
+        syncBigScreenChatVisibility();
+      });
+    }
+
+    if (btnRestoreFromBigChat) {
+      btnRestoreFromBigChat.addEventListener('click', () => {
+        if (document.fullscreenElement || document.webkitFullscreenElement) {
+          if (document.exitFullscreen) document.exitFullscreen();
+          else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+        }
+        if (stageContainer && stageContainer.classList.contains('mobile-stage-maximized')) {
           stageContainer.classList.remove('mobile-stage-maximized');
           if (theaterIconExpand && theaterIconRestore) {
             theaterIconExpand.classList.remove('hidden');
             theaterIconRestore.classList.add('hidden');
           }
         }
-        btnFloatingChatPill.classList.add('hidden');
-        if (floatingChatBadge) floatingChatBadge.classList.add('hidden');
-        tabBtnChat.click();
-        chatInput.focus();
-        setTimeout(() => {
-          ChatManager.scrollToBottom();
-        }, 150);
+        syncBigScreenChatVisibility();
       });
     }
+
+    if (bigScreenChatForm && bigScreenChatInput) {
+      bigScreenChatForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const text = bigScreenChatInput.value.trim();
+        if (!text || !socket || !currentRoomId) return;
+        socket.emit('chat:send', { text });
+        bigScreenChatInput.value = '';
+      });
+    }
+
+    document.addEventListener('fullscreenchange', syncBigScreenChatVisibility);
+    document.addEventListener('webkitfullscreenchange', syncBigScreenChatVisibility);
 
     btnToggleFullscreen.addEventListener('click', () => {
       const isFs = document.fullscreenElement || document.webkitFullscreenElement;

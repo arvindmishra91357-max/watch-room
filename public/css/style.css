@@ -1875,49 +1875,207 @@ body::after {
    True Mobile First: Split Theater + Chat, Zero Hidden Typing Space, Safe Areas
    ========================================================================== */
 
-/* Base Floating Chat Pill (used when video is maximized on mobile) */
+/* Base Floating Chat Dot Pill (used when video is maximized & chat minimized to dot) */
 .floating-chat-pill {
   display: none;
   position: absolute;
-  bottom: 16px;
-  right: 16px;
-  z-index: 50;
+  bottom: 14px;
+  right: 14px;
+  z-index: 60;
+  width: 46px;
+  height: 46px;
   align-items: center;
-  gap: 8px;
-  padding: 8px 16px;
-  background: hsla(222, 47%, 9%, 0.88);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid var(--border-focus);
+  justify-content: center;
+  padding: 0;
+  background: rgba(15, 23, 42, 0.52);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
   border-radius: var(--radius-full);
-  color: var(--text-main);
-  font-size: 0.88rem;
-  font-weight: 700;
+  color: #fff;
   cursor: pointer;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6), 0 0 16px var(--primary-glow);
-  transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+  transition: transform 0.2s ease, background 0.2s ease;
 }
 
 .floating-chat-pill:active {
-  transform: scale(0.96);
+  transform: scale(0.94);
 }
 
 .floating-chat-pill svg {
-  width: 17px;
-  height: 17px;
-  color: var(--primary-hover);
+  width: 19px;
+  height: 19px;
+  color: var(--accent-cyan);
+}
+
+.floating-chat-dot-indicator {
+  display: none;
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--accent-rose);
+  box-shadow: 0 0 8px var(--accent-rose);
+  animation: pulse-beacon 1.4s infinite;
+}
+
+.floating-chat-dot-indicator.has-unread {
+  display: block;
 }
 
 .floating-unread-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
   background: var(--accent-rose);
   color: #fff;
-  font-size: 0.72rem;
+  font-size: 0.68rem;
   font-weight: 800;
-  padding: 2px 7px;
+  padding: 1px 6px;
   border-radius: var(--radius-full);
   min-width: 18px;
   text-align: center;
   box-shadow: 0 0 10px hsla(348, 86%, 61%, 0.6);
+}
+
+/* Transparent Big-Screen Chat Overlay */
+.big-screen-chat-overlay {
+  position: absolute;
+  bottom: 14px;
+  left: 12px;
+  z-index: 55;
+  width: min(320px, calc(100% - 76px));
+  max-height: 48%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: transparent;
+  pointer-events: auto;
+}
+
+.big-chat-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 8px;
+  border-radius: var(--radius-full);
+  background: rgba(6, 10, 22, 0.34);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  width: fit-content;
+}
+
+.big-chat-label {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.85);
+  letter-spacing: 0.03em;
+}
+
+.big-chat-toolbar-btns {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.big-chat-mini-btn {
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: #fff;
+  border-radius: var(--radius-full);
+  padding: 2px 8px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.big-screen-chat-feed {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  background: transparent;
+  scrollbar-width: none;
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 100%);
+  padding-top: 12px;
+}
+
+.big-screen-chat-feed::-webkit-scrollbar {
+  display: none;
+}
+
+.big-chat-msg {
+  background: rgba(6, 10, 22, 0.22);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  padding: 4px 10px;
+  border-radius: 10px;
+  font-size: 0.78rem;
+  line-height: 1.35;
+  color: rgba(255, 255, 255, 0.96);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
+  width: fit-content;
+  max-width: 100%;
+  word-break: break-word;
+}
+
+.big-chat-msg.system {
+  font-size: 0.7rem;
+  color: rgba(203, 213, 225, 0.88);
+  background: rgba(6, 10, 22, 0.16);
+}
+
+.big-chat-sender {
+  font-weight: 700;
+  color: var(--accent-cyan);
+}
+
+.big-chat-msg.me .big-chat-sender {
+  color: #a5b4fc;
+}
+
+.big-screen-chat-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px 3px 12px;
+  border-radius: var(--radius-full);
+  background: rgba(6, 10, 22, 0.34);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+.big-screen-chat-input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: #fff;
+  font-size: 14px;
+}
+
+.big-screen-chat-input::placeholder {
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.big-screen-chat-send {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background: rgba(99, 102, 241, 0.78);
+  color: #fff;
+  font-size: 0.78rem;
+  cursor: pointer;
+  flex-shrink: 0;
 }
 
 /* Empty Mobile Note in Theater */
@@ -2231,16 +2389,19 @@ body.keyboard-open .stage-container:not(.mobile-stage-collapsed) {
     position: relative;
   }
 
-  /* Stage Container: Top ~36vh on mobile split view */
+  /* Stage Container: Clean split view with non-overlapping bottom dock */
   .stage-container {
     width: 100%;
-    height: 36vh;
-    min-height: 190px;
-    max-height: 270px;
+    height: 41vh;
+    height: 41dvh;
+    min-height: 225px;
+    max-height: 330px;
     flex-shrink: 0;
     border-right: none;
     border-bottom: 1px solid var(--border-subtle);
     position: relative;
+    display: flex;
+    flex-direction: column;
     transition: height 0.28s cubic-bezier(0.16, 1, 0.3, 1), min-height 0.28s ease, max-height 0.28s ease;
   }
 
@@ -2258,8 +2419,11 @@ body.keyboard-open .stage-container:not(.mobile-stage-collapsed) {
     display: none !important;
   }
 
-  .room-layout.mode-video .floating-chat-pill,
-  .stage-container.mobile-stage-maximized .floating-chat-pill {
+  .stage-container.mobile-stage-maximized .stage-dock {
+    display: none !important;
+  }
+
+  .stage-container.mobile-stage-maximized .floating-chat-pill:not(.hidden) {
     display: inline-flex !important;
   }
 
@@ -2274,8 +2438,12 @@ body.keyboard-open .stage-container:not(.mobile-stage-collapsed) {
   }
 
   .theater-wrapper {
-    height: 100%;
+    flex: 1;
+    min-height: 0;
+    height: auto;
     width: 100%;
+    display: flex;
+    flex-direction: column;
   }
 
   .screen-video {
@@ -2329,86 +2497,95 @@ body.keyboard-open .stage-container:not(.mobile-stage-collapsed) {
 
   /* Compact Empty Theater State on Mobile */
   .empty-theater-state {
-    padding: 8px 12px 42px;
+    padding: 8px 12px 10px;
     max-width: 100%;
     justify-content: center;
   }
 
   .empty-graphic {
-    width: 48px;
-    height: 48px;
+    width: 42px;
+    height: 42px;
     margin-bottom: 4px;
   }
 
   .ambient-screen-glow,
   .circle-1 {
-    width: 44px;
-    height: 44px;
+    width: 40px;
+    height: 40px;
   }
 
   .circle-2 {
-    width: 32px;
-    height: 32px;
+    width: 28px;
+    height: 28px;
   }
 
   .radar-center {
-    width: 24px;
-    height: 24px;
+    width: 22px;
+    height: 22px;
   }
 
   .display-icon {
-    width: 13px;
-    height: 13px;
+    width: 12px;
+    height: 12px;
   }
 
   .empty-room-pill {
     padding: 2px 10px;
-    font-size: 0.72rem;
-    margin-bottom: 4px;
-    min-height: 28px;
+    font-size: 0.7rem;
+    margin-bottom: 3px;
+    min-height: 24px;
   }
 
   .empty-title {
-    font-size: 0.95rem;
-    margin-bottom: 2px;
+    font-size: 0.94rem;
+    margin-bottom: 6px;
   }
 
-  .empty-subtitle {
-    display: none; /* Subtitle hidden on mobile to prevent clutter */
-  }
-
+  .empty-subtitle,
   .empty-mobile-note {
-    display: block !important;
+    display: none !important;
   }
 
-  .empty-action-btn {
-    padding: 7px 16px;
-    font-size: 0.82rem;
-    min-height: 38px;
-    margin-top: 2px;
+  .empty-action-btn,
+  .empty-upload-btn {
+    padding: 7px 11px;
+    font-size: 0.76rem;
+    min-height: 34px;
+    margin-top: 0;
   }
 
-  /* Mobile Stage Dock: Centered floating pill */
+  /* Mobile Stage Dock: Clean non-overlapping bottom action bar inside stage */
   .stage-dock {
-    bottom: 8px;
-    padding: 4px 8px;
+    position: relative;
+    bottom: auto;
+    left: auto;
+    transform: none;
+    width: 100%;
+    max-width: 100%;
+    padding: 6px 8px;
     gap: 6px;
-    background: hsla(222, 47%, 9%, 0.94);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-full);
-    max-width: calc(100% - 16px);
+    justify-content: space-evenly;
+    background: var(--bg-surface-elevated);
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+    border-radius: 0;
     z-index: 20;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.5);
+    box-shadow: none;
+    flex-shrink: 0;
+  }
+
+  .dock-chat-btn {
+    display: none !important;
   }
 
   .btn-dock {
-    padding: 6px 10px;
-    font-size: 0.78rem;
+    flex: 1;
+    justify-content: center;
+    padding: 6px 8px;
+    font-size: 0.76rem;
     gap: 5px;
     min-height: 36px;
-    border-radius: var(--radius-full);
+    border-radius: var(--radius-sm);
   }
 
   .btn-dock .btn-icon {
@@ -2603,45 +2780,56 @@ body.keyboard-open .stage-container:not(.mobile-stage-collapsed) {
   }
 }
 
+@media (max-width: 640px) {
+  .header-room-actions,
+  #headerLeaveRoomBtn {
+    display: none !important;
+  }
+}
+
 /* ==========================================================================
    Small Mobile Phones (<= 480px)
    ========================================================================== */
 @media (max-width: 480px) {
-  /* In active room, hide brand logo text so code and icons fit without wrap */
+  /* In active room, hide brand logo text so code and icons fit cleanly */
   #roomView:not(.hidden) ~ .app-header .brand-name,
   .app-header:has(~ .app-main #roomView:not(.hidden)) .brand-name {
     display: none;
   }
 
   .header-room-info {
-    gap: 4px;
+    gap: 6px;
   }
 
   .room-code-badge {
-    padding: 3px 6px;
+    padding: 4px 8px;
   }
 
   .presence-pill {
-    padding: 3px 6px;
+    padding: 4px 8px;
   }
 
-  /* Dock buttons text shortening */
   .stage-dock {
-    padding: 3px 6px;
-    gap: 4px;
+    padding: 5px 6px;
+    gap: 5px;
   }
 
   .btn-dock {
-    padding: 5px 8px;
-    font-size: 0.74rem;
+    padding: 5px 6px;
+    font-size: 0.72rem;
   }
 
   .action-card {
-    padding: 14px 12px 16px;
+    padding: 16px 14px 18px;
   }
 
   .features-bar {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+  }
+
+  .feature-item {
+    padding: 10px;
   }
 
   /* Modal cards fill width comfortably */
@@ -3158,7 +3346,7 @@ body.keyboard-open .stage-container:not(.mobile-stage-collapsed) {
 /* Mobile adjustments for new Media Stage & 3-Tab Sidebar */
 @media (max-width: 768px) {
   .shared-media-container {
-    padding-bottom: 52px;
+    padding-bottom: 0;
   }
 
   .shared-media-header {
@@ -3173,28 +3361,22 @@ body.keyboard-open .stage-container:not(.mobile-stage-collapsed) {
     gap: 6px;
   }
 
-  .empty-upload-btn {
-    padding: 7px 14px;
-    font-size: 0.8rem;
-    min-height: 36px;
-  }
-
   .tab-btn {
     padding: 6px 6px;
     font-size: 0.76rem;
     gap: 4px;
   }
+}
 
-  .stage-dock {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    scrollbar-width: none;
-    max-width: calc(100% - 12px);
-  }
+/* Fullscreen support for Transparent Big-Screen Chat */
+.theater-wrapper:fullscreen .big-screen-chat-overlay:not(.hidden),
+.theater-wrapper:-webkit-full-screen .big-screen-chat-overlay:not(.hidden) {
+  display: flex !important;
+}
 
-  .stage-dock::-webkit-scrollbar {
-    display: none;
-  }
+.theater-wrapper:fullscreen .floating-chat-pill:not(.hidden),
+.theater-wrapper:-webkit-full-screen .floating-chat-pill:not(.hidden) {
+  display: inline-flex !important;
 }
 
 /* Extra-Small Phones (<= 380px) */
