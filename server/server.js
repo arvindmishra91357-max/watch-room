@@ -22,8 +22,8 @@ const io = new Server(server, {
     origin: '*',
     methods: ['GET', 'POST']
   },
-  pingTimeout: 30000,
-  pingInterval: 15000,
+  pingTimeout: 12000,
+  pingInterval: 10000,
   transports: ['websocket', 'polling']
 });
 

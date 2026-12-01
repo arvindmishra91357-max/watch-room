@@ -331,6 +331,16 @@
                 <span id="sharingBadgeText">LIVE STREAM</span>
               </div>
 
+              <!-- Prominent Viewer Unmute Banner (shown whenever browser autoplay mutes stream) -->
+              <button id="unmuteBannerBtn" type="button" class="unmute-banner-btn hidden" title="Click to hear stream audio">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="unmute-banner-icon">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                  <line x1="23" y1="9" x2="17" y2="15"></line>
+                  <line x1="17" y1="9" x2="23" y2="15"></line>
+                </svg>
+                <span>Sound Muted — Click to Turn On Voice</span>
+              </button>
+
               <!-- Floating Top-Right Video Controls (when video active) -->
               <div id="videoFloatingControls" class="video-floating-controls hidden">
                 <button id="btnSwitchCamera" class="btn-ctrl hidden" title="Flip Camera" aria-label="Flip camera">
@@ -475,6 +485,24 @@
                   <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
                 </svg>
                 <span id="shareBtnLabel">Share Screen</span>
+              </button>
+
+              <!-- Microphone Voice Toggle Button -->
+              <button id="btnToggleMic" type="button" class="btn btn-secondary btn-dock" title="Turn Microphone On/Off while sharing">
+                <svg id="micIconOff" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="btn-icon">
+                  <line x1="1" y1="1" x2="23" y2="23"></line>
+                  <path d="M9 9v3a3 3 0 0 0 5.12 2.12M15 9.34V4a3 3 0 0 0-5.94-.6"></path>
+                  <path d="M17 16.95A7 7 0 0 1 5 12v-2m14 0v2a7 7 0 0 1-.11 1.23"></path>
+                  <line x1="12" y1="19" x2="12" y2="23"></line>
+                  <line x1="8" y1="23" x2="16" y2="23"></line>
+                </svg>
+                <svg id="micIconOn" class="hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="btn-icon">
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                  <line x1="12" y1="19" x2="12" y2="23"></line>
+                  <line x1="8" y1="23" x2="16" y2="23"></line>
+                </svg>
+                <span id="micBtnLabel" class="btn-text">Mic Off</span>
               </button>
 
               <!-- Upload Media / File Button -->

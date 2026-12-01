@@ -1047,6 +1047,50 @@ body::after {
   background: hsla(222, 35%, 26%, 0.6);
 }
 
+.unmute-banner-btn {
+  position: absolute;
+  top: 62px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 26;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 16px;
+  border-radius: var(--radius-full);
+  border: 1px solid hsla(38, 95%, 60%, 0.65);
+  background: linear-gradient(135deg, hsla(32, 95%, 52%, 0.94), hsla(18, 92%, 48%, 0.94));
+  color: #fff;
+  font-size: 0.84rem;
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+  animation: pulseUnmute 1.8s infinite;
+  white-space: nowrap;
+}
+
+.unmute-banner-btn svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.unmute-banner-btn:hover {
+  filter: brightness(1.08);
+  transform: translateX(-50%) scale(1.03);
+}
+
+@keyframes pulseUnmute {
+  0%, 100% { box-shadow: 0 6px 20px hsla(25, 95%, 52%, 0.45); }
+  50% { box-shadow: 0 6px 28px hsla(25, 95%, 52%, 0.85); }
+}
+
+.btn-dock.mic-active {
+  background: linear-gradient(135deg, hsla(142, 72%, 38%, 0.95), hsla(158, 74%, 34%, 0.95));
+  border-color: hsla(142, 72%, 56%, 0.65);
+  color: #fff;
+}
+
 /* Ultra-Modern Empty State Graphic */
 .empty-theater-state {
   display: flex;

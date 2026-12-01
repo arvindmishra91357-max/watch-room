@@ -109,12 +109,17 @@
   const btnToggleAudio = document.getElementById('btnToggleAudio');
   const audioIconOn = document.getElementById('audioIconOn');
   const audioIconMuted = document.getElementById('audioIconMuted');
+  const unmuteBannerBtn = document.getElementById('unmuteBannerBtn');
 
   // DOM Elements - Stage Bottom Dock
   const btnToggleShareScreen = document.getElementById('btnToggleShareScreen');
   const shareIconStart = document.getElementById('shareIconStart');
   const shareIconStop = document.getElementById('shareIconStop');
   const shareBtnLabel = document.getElementById('shareBtnLabel');
+  const btnToggleMic = document.getElementById('btnToggleMic');
+  const micIconOff = document.getElementById('micIconOff');
+  const micIconOn = document.getElementById('micIconOn');
+  const micBtnLabel = document.getElementById('micBtnLabel');
   const btnDockUploadMedia = document.getElementById('btnDockUploadMedia');
   const btnDockCopyLink = document.getElementById('btnDockCopyLink');
   const btnDockLeaveRoom = document.getElementById('btnDockLeaveRoom');
@@ -379,8 +384,9 @@
       if (data.screenSharer) {
         hideSharedMediaStage();
         if (data.screenSharer.socketId !== socket.id) {
+          resetMsePlayer();
           handleRemoteScreenActive(data.screenSharer.userName);
-          ScreenShareManager.ensureViewerStream(data.screenSharer);
+          ScreenShareManager.ensureViewerStream(data.screenSharer, { delayMs: 60 });
         }
       } else if (data.activeMedia) {
         const mediaItem = roomMediaList.find((m) => m.id === data.activeMedia.mediaId);
@@ -545,6 +551,36 @@
   }
 
   let mseRelayState = null;
+  let viewerPlaySeq = 0;
+
+  function syncAudioMuteUI() {
+    if (!mainScreenVideo) return;
+    const muted = Boolean(mainScreenVideo.muted);
+    if (audioIconOn) audioIconOn.classList.toggle('hidden', muted);
+    if (audioIconMuted) audioIconMuted.classList.toggle('hidden', !muted);
+    if (unmuteBannerBtn) {
+      const videoVisible = !mainScreenVideo.classList.contains('hidden');
+      const showBanner = !isSharingLocalScreen && videoVisible && muted;
+      unmuteBannerBtn.classList.toggle('hidden', !showBanner);
+    }
+  }
+
+  function unmuteViewerAudio() {
+    if (!mainScreenVideo || isSharingLocalScreen) return;
+    mainScreenVideo.muted = false;
+    syncAudioMuteUI();
+    if (mainScreenVideo.paused) {
+      mainScreenVideo.play().catch(() => {});
+    }
+  }
+
+  function updateMicButtonUI(enabled) {
+    if (!btnToggleMic) return;
+    btnToggleMic.classList.toggle('mic-active', Boolean(enabled));
+    if (micIconOn) micIconOn.classList.toggle('hidden', !enabled);
+    if (micIconOff) micIconOff.classList.toggle('hidden', Boolean(enabled));
+    if (micBtnLabel) micBtnLabel.textContent = enabled ? 'Mic On' : 'Mic Off';
+  }
 
   function resetMsePlayer() {
     if (mainScreenVideo && mainScreenVideo.playbackRate !== 1) {
@@ -563,21 +599,36 @@
   }
 
   function playViewerVideoWithAutoplayFallback() {
+    if (!mainScreenVideo) return;
+    const seq = ++viewerPlaySeq;
     const playPromise = mainScreenVideo.play();
     if (playPromise !== undefined) {
-      playPromise.catch((err) => {
-        if (err && err.name === 'AbortError') return;
+      playPromise.then(() => {
+        if (seq === viewerPlaySeq) syncAudioMuteUI();
+      }).catch((err) => {
+        if (seq !== viewerPlaySeq) return;
+        if (err && err.name === 'AbortError') {
+          // Retry automatically once media is ready if aborted mid-transition
+          const onCanPlay = () => {
+            if (seq === viewerPlaySeq && mainScreenVideo.paused && (mainScreenVideo.srcObject || mainScreenVideo.src)) {
+              playViewerVideoWithAutoplayFallback();
+            }
+          };
+          mainScreenVideo.addEventListener('canplay', onCanPlay, { once: true });
+          return;
+        }
         console.warn('[Video] Browser autoplay policy blocked unmuted video. Falling back to muted playback:', err);
         mainScreenVideo.muted = true;
-        audioIconOn.classList.add('hidden');
-        audioIconMuted.classList.remove('hidden');
+        syncAudioMuteUI();
         mainScreenVideo.play().then(() => {
-          showToast('Stream is playing muted. Click speaker icon to unmute.', 'info');
+          showToast('Stream is playing muted. Click anywhere or the orange button to turn on voice!', 'info');
         }).catch((e) => {
           if (e && e.name === 'AbortError') return;
           console.error('[Video] Playback failed completely:', e);
         });
       });
+    } else {
+      syncAudioMuteUI();
     }
   }
 
@@ -690,13 +741,16 @@
         if (isLocal) {
           // Local presenter audio muted to prevent feedback loop
           mainScreenVideo.muted = true;
-          audioIconOn.classList.add('hidden');
-          audioIconMuted.classList.remove('hidden');
+          syncAudioMuteUI();
           if (streamChanged || mainScreenVideo.paused) {
             mainScreenVideo.play().catch(e => console.warn('[Video] Presenter play warning:', e));
           }
-        } else if (streamChanged || mainScreenVideo.paused) {
-          playViewerVideoWithAutoplayFallback();
+        } else {
+          if (streamChanged || mainScreenVideo.paused) {
+            playViewerVideoWithAutoplayFallback();
+          } else {
+            syncAudioMuteUI();
+          }
         }
       },
       onRelayStatus: (sharerName) => {
@@ -829,6 +883,10 @@
                   }
                 } catch (e) {}
 
+                if (mainScreenVideo.paused && !isSharingLocalScreen) {
+                  playViewerVideoWithAutoplayFallback();
+                }
+
                 pumpQueue();
               });
 
@@ -953,11 +1011,11 @@
     mainScreenVideo.removeAttribute('src');
     mainScreenVideo.load();
     mainScreenVideo.muted = false;
-    audioIconOn.classList.remove('hidden');
-    audioIconMuted.classList.add('hidden');
+    syncAudioMuteUI();
     if (btnSwitchCamera) btnSwitchCamera.classList.add('hidden');
     if (btnReconnectStream) btnReconnectStream.classList.add('hidden');
     mainScreenVideo.classList.add('hidden');
+    if (unmuteBannerBtn) unmuteBannerBtn.classList.add('hidden');
     if (relayScreenCanvas) {
       const ctx = relayScreenCanvas.getContext('2d');
       if (ctx) ctx.clearRect(0, 0, relayScreenCanvas.width, relayScreenCanvas.height);
@@ -1793,6 +1851,7 @@
 
     // Reset WebRTC & shared media state
     ScreenShareManager.reset();
+    updateMicButtonUI(false);
     hideSharedMediaStage();
     handleScreenInactive();
     roomMediaList = [];
@@ -2416,14 +2475,54 @@
 
     btnToggleAudio.addEventListener('click', () => {
       mainScreenVideo.muted = !mainScreenVideo.muted;
-      if (mainScreenVideo.muted) {
-        audioIconOn.classList.add('hidden');
-        audioIconMuted.classList.remove('hidden');
-      } else {
-        audioIconOn.classList.remove('hidden');
-        audioIconMuted.classList.add('hidden');
+      syncAudioMuteUI();
+      if (!mainScreenVideo.muted && mainScreenVideo.paused) {
+        mainScreenVideo.play().catch(() => {});
       }
     });
+
+    if (unmuteBannerBtn) {
+      unmuteBannerBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        unmuteViewerAudio();
+        showToast('Audio turned on!', 'success');
+      });
+    }
+
+    if (theaterWrapper) {
+      theaterWrapper.addEventListener('click', (e) => {
+        if (isSharingLocalScreen || !mainScreenVideo.muted || mainScreenVideo.classList.contains('hidden')) return;
+        if (e.target.closest('button, a, input, .big-screen-chat-overlay, .video-floating-controls')) return;
+        unmuteViewerAudio();
+        showToast('Audio turned on!', 'success');
+      });
+    }
+
+    if (btnToggleMic) {
+      btnToggleMic.addEventListener('click', async () => {
+        try {
+          const enabled = await ScreenShareManager.toggleMicrophone();
+          updateMicButtonUI(enabled);
+          if (enabled) {
+            showToast(
+              ScreenShareManager.isBroadcasting
+                ? 'Microphone ON — your voice is live!'
+                : 'Microphone ready — your voice will stream when you share screen/movie.',
+              'success'
+            );
+          } else {
+            showToast('Microphone turned off.', 'info');
+          }
+        } catch (err) {
+          updateMicButtonUI(false);
+          if (err && err.message === 'PERMISSION_DENIED') {
+            showToast('Microphone permission denied by browser.', 'error');
+          } else {
+            showToast(err.message || 'Could not access microphone.', 'error');
+          }
+        }
+      });
+    }
 
     // Popstate (Back button navigation)
     window.addEventListener('popstate', (e) => {

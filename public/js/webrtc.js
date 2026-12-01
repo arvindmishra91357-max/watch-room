@@ -25,7 +25,12 @@
       this.boundListeners = null;
       this.rtcConfig = DEFAULT_RTC_CONFIG;
       this.iceConfigLoaded = false;
+      this.iceConfigPromise = null;
       this.localStream = null;
+      this.rawAudioTracks = [];
+      this.micEnabled = false;
+      this.micStream = null;
+      this.micMixCtx = null;
       this.remoteStream = null;
       this.isBroadcasting = false;
       this.broadcastMode = null; // 'screen' | 'camera' | 'media' | null
@@ -43,6 +48,8 @@
       this.viewerOfferCheckTimer = null;
       this.viewerRetryTimer = null;
       this.viewerRelayFallbackTimer = null;
+      this.viewerHealthTimer = null;
+      this.viewerDisconnectTicks = 0;
 
       // Presenter MSE MediaRecorder relay (30fps + audio) & JPEG fallback state
       this.mseRecorders = new Map(); // viewerSocketId -> session { rec, gen, seq, bitrate, ... }
@@ -87,21 +94,32 @@
     }
 
     async loadIceConfig() {
-      if (this.iceConfigLoaded) return;
-      this.iceConfigLoaded = true;
-      try {
-        const res = await fetch('/api/ice-config');
-        if (!res.ok) return;
-        const data = await res.json();
-        if (data && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-          this.rtcConfig = {
-            ...DEFAULT_RTC_CONFIG,
-            iceServers: data.iceServers
-          };
+      if (this.iceConfigLoaded) return this.rtcConfig;
+      if (this.iceConfigPromise) return this.iceConfigPromise;
+
+      this.iceConfigPromise = (async () => {
+        try {
+          if (typeof fetch !== 'function') return this.rtcConfig;
+          const timeoutPromise = new Promise((res) => setTimeout(() => res(null), 1200));
+          const res = await Promise.race([fetch('/api/ice-config'), timeoutPromise]);
+          if (res && res.ok) {
+            const data = await res.json();
+            if (data && Array.isArray(data.iceServers) && data.iceServers.length > 0) {
+              this.rtcConfig = {
+                ...DEFAULT_RTC_CONFIG,
+                iceServers: data.iceServers
+              };
+            }
+          }
+        } catch (err) {
+          // Silently fall back to default STUN configuration
+        } finally {
+          this.iceConfigLoaded = true;
         }
-      } catch (err) {
-        // Silently fall back to default STUN configuration
-      }
+        return this.rtcConfig;
+      })();
+
+      return this.iceConfigPromise;
     }
 
     canShareScreen() {
@@ -305,6 +323,58 @@
       return 0;
     }
 
+    ensureHostAudioContext() {
+      const AudioCtx = (typeof window !== 'undefined') && (window.AudioContext || window.webkitAudioContext);
+      if (!AudioCtx) return null;
+      if (!this.hostKeepaliveCtx || this.hostKeepaliveCtx.state === 'closed') {
+        this.hostKeepaliveCtx = new AudioCtx();
+      }
+      if (this.hostKeepaliveCtx.state === 'suspended') {
+        this.hostKeepaliveCtx.resume().catch(() => {});
+      }
+      return this.hostKeepaliveCtx;
+    }
+
+    buildMseKeepaliveStream(sourceStream) {
+      const videoTracks = sourceStream.getVideoTracks();
+      const audioTracks = sourceStream.getAudioTracks();
+      const ctx = this.ensureHostAudioContext();
+      if (!ctx || audioTracks.length === 0) {
+        return { stream: sourceStream, cleanup: null };
+      }
+
+      try {
+        if (ctx.state === 'suspended') {
+          ctx.resume().catch(() => {});
+        }
+        const dest = ctx.createMediaStreamDestination();
+        const src = ctx.createMediaStreamSource(new MediaStream(audioTracks));
+        src.connect(dest);
+
+        // Keep an inaudible -94dB pulse flowing so Opus DTX never starves MediaRecorder chunk 0
+        const osc = ctx.createOscillator();
+        osc.frequency.value = 2;
+        const quietGain = ctx.createGain();
+        quietGain.gain.value = 0.00002;
+        osc.connect(quietGain);
+        quietGain.connect(dest);
+        osc.start();
+
+        const outTracks = [...videoTracks, ...dest.stream.getAudioTracks()];
+        return {
+          stream: new MediaStream(outTracks),
+          cleanup: () => {
+            try { osc.stop(); } catch (e) {}
+            try { osc.disconnect(); } catch (e) {}
+            try { quietGain.disconnect(); } catch (e) {}
+            try { src.disconnect(); } catch (e) {}
+          }
+        };
+      } catch (err) {
+        return { stream: sourceStream, cleanup: null };
+      }
+    }
+
     startMseRelayForViewer(viewerSocketId, mimeType, videoOnlyFallback = false, bitrateOverride = 900000) {
       this.stopMseRecorderForViewer(viewerSocketId);
       if (!this.localStream || !this.isBroadcasting) return;
@@ -313,10 +383,13 @@
       if (videoTracks.length === 0) return;
 
       const useVideoOnly = videoOnlyFallback || this.localStream.getAudioTracks().length === 0;
-      const recordStream = useVideoOnly ? new MediaStream(videoTracks) : this.localStream;
+      const keepalive = useVideoOnly
+        ? { stream: new MediaStream(videoTracks), cleanup: null }
+        : this.buildMseKeepaliveStream(this.localStream);
+      const recordStream = keepalive.stream;
       const effectiveMime = useVideoOnly
         ? (this.pickRecorderMimeType(recordStream) || 'video/webm')
-        : mimeType;
+        : (this.pickRecorderMimeType(recordStream) || mimeType);
 
       const targetBitrate = Math.max(320000, Math.min(1400000, bitrateOverride || 900000));
       const gen = (this.mseGenerations.get(viewerSocketId) || 0) + 1;
@@ -341,17 +414,17 @@
           pipeRttMs: 0,
           startedAt: Date.now(),
           healthySince: Date.now(),
+          keepaliveCleanup: keepalive.cleanup,
           stallTimer: null,
           restartTimer: null,
           disposed: false
         };
 
-        // If audio track is silent/suspended, vp8,opus can stall waiting for audio samples;
-        // auto-switch to video-only vp8 after 650ms so video ALWAYS starts immediately.
+        // Safety fallback to video-only after 1400ms ONLY if Audio+Video fails to produce clusters
         const stallTimer = setTimeout(() => {
           if (gotFirstChunk || session.disposed || !this.isBroadcasting || this.mseRecorders.get(viewerSocketId) !== session) return;
           if (!useVideoOnly) {
-            console.warn('[Relay] Audio+Video MediaRecorder stalled (silent audio track); switching to video-only 30fps MSE.');
+            console.warn('[Relay] Audio+Video MediaRecorder stalled (audio unavailable); switching to video-only 30fps MSE.');
             this.startMseRelayForViewer(viewerSocketId, effectiveMime, true, targetBitrate);
           } else {
             console.warn('[Relay] MSE MediaRecorder stalled; switching to JPEG canvas relay.');
@@ -360,7 +433,7 @@
             this.startRelayLoop();
             this.scheduleNextRelayTick(0);
           }
-        }, 650);
+        }, 1400);
 
         session.stallTimer = stallTimer;
 
@@ -506,6 +579,9 @@
         this.mseRecorders.delete(viewerSocketId);
         if (session.stallTimer) clearTimeout(session.stallTimer);
         if (session.restartTimer) clearTimeout(session.restartTimer);
+        if (typeof session.keepaliveCleanup === 'function') {
+          try { session.keepaliveCleanup(); } catch (e) {}
+        }
         session.sentTimestamps.clear();
         try {
           if (session.rec && session.rec.state !== 'inactive') session.rec.stop();
@@ -527,7 +603,7 @@
       }
     }
 
-    clearViewerTimers() {
+    clearViewerTimers({ keepHealthWatchdog = false } = {}) {
       if (this.viewerOfferCheckTimer) {
         clearTimeout(this.viewerOfferCheckTimer);
         this.viewerOfferCheckTimer = null;
@@ -540,10 +616,48 @@
         clearTimeout(this.viewerRelayFallbackTimer);
         this.viewerRelayFallbackTimer = null;
       }
+      if (!keepHealthWatchdog && this.viewerHealthTimer) {
+        clearInterval(this.viewerHealthTimer);
+        this.viewerHealthTimer = null;
+      }
+      this.viewerDisconnectTicks = 0;
       for (const timer of this.p2pPromotionTimers.values()) {
         clearTimeout(timer);
       }
       this.p2pPromotionTimers.clear();
+    }
+
+    startViewerHealthWatchdog(sharerId) {
+      if (this.viewerHealthTimer && typeof clearInterval === 'function') {
+        clearInterval(this.viewerHealthTimer);
+        this.viewerHealthTimer = null;
+      }
+      if (typeof setInterval !== 'function') return;
+      this.viewerDisconnectTicks = 0;
+      this.viewerHealthTimer = setInterval(() => {
+        if (this.isBroadcasting || this.currentSharerSocketId !== sharerId) {
+          clearInterval(this.viewerHealthTimer);
+          this.viewerHealthTimer = null;
+          return;
+        }
+        const pc = this.peerConnections.get(sharerId);
+        if (this.hasRenderedRemoteVideo && !this.isRelayActive) {
+          const broken = !pc || pc.iceConnectionState === 'failed' || pc.connectionState === 'failed' || pc.connectionState === 'closed';
+          const disconnected = pc && pc.iceConnectionState === 'disconnected';
+          if (disconnected) {
+            this.viewerDisconnectTicks++;
+          } else {
+            this.viewerDisconnectTicks = 0;
+          }
+          if (broken || this.viewerDisconnectTicks >= 2) {
+            console.warn('[WebRTC] Active P2P connection dropped; auto-recovering stream...');
+            this.hasRenderedRemoteVideo = false;
+            this.viewerDisconnectTicks = 0;
+            this.requestOfferFromSharer(sharerId, { force: true });
+            this.activateRelayFallback(sharerId);
+          }
+        }
+      }, 2500);
     }
 
     /**
@@ -552,7 +666,7 @@
     notifyVideoFrameReceived() {
       if (this.isBroadcasting) return;
       this.hasRenderedRemoteVideo = true;
-      this.clearViewerTimers();
+      this.clearViewerTimers({ keepHealthWatchdog: true });
       if (this.onConnectionModeChange) {
         this.onConnectionModeChange('p2p');
       }
@@ -631,6 +745,8 @@
           this.activateRelayFallback(sharerId);
         }
       }, 4500);
+
+      this.startViewerHealthWatchdog(sharerId);
     }
 
     requestOfferFromSharer(sharerSocketId, { force = false } = {}) {
@@ -650,6 +766,8 @@
         }
         throw new Error('Screen sharing is not supported by your current browser.');
       }
+
+      this.ensureHostAudioContext();
 
       try {
         let stream = null;
@@ -781,6 +899,7 @@
      */
     async startMediaElementStream(videoEl, participantsOrGetter = []) {
       if (!videoEl) throw new Error('Video element missing');
+      this.ensureHostAudioContext();
       const captureFn = videoEl.captureStream || videoEl.mozCaptureStream;
       if (typeof captureFn !== 'function') {
         throw new Error('Instant video stream capture is not supported in this browser. Use Fast Upload instead.');
@@ -810,6 +929,128 @@
       return this.localStream;
     }
 
+    cleanupMicMixer() {
+      if (this.micMixCtx) {
+        try { this.micMixCtx.close(); } catch (e) {}
+        this.micMixCtx = null;
+      }
+    }
+
+    stopMicrophoneTrack() {
+      if (this.micStream) {
+        this.micStream.getTracks().forEach((t) => {
+          try { t.stop(); } catch (e) {}
+        });
+        this.micStream = null;
+      }
+    }
+
+    async toggleMicrophone() {
+      if (this.micEnabled) {
+        this.micEnabled = false;
+        this.stopMicrophoneTrack();
+        this.cleanupMicMixer();
+        if (this.isBroadcasting && this.localStream) {
+          await this.syncBroadcastAudioTrack();
+        }
+        return false;
+      }
+
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
+        throw new Error('Microphone is not supported in this browser.');
+      }
+
+      try {
+        this.micStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          }
+        });
+      } catch (err) {
+        if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+          throw new Error('PERMISSION_DENIED');
+        }
+        throw err;
+      }
+
+      this.micEnabled = true;
+      if (this.isBroadcasting && this.localStream) {
+        await this.syncBroadcastAudioTrack();
+      }
+      return true;
+    }
+
+    buildMixedAudioTrack() {
+      const sysTracks = (this.rawAudioTracks || []).filter((t) => t && t.readyState === 'live');
+      const micTracks = (this.micEnabled && this.micStream)
+        ? this.micStream.getAudioTracks().filter((t) => t && t.readyState === 'live')
+        : [];
+
+      if (micTracks.length === 0) {
+        return sysTracks[0] || null;
+      }
+      if (sysTracks.length === 0) {
+        return micTracks[0];
+      }
+
+      const AudioCtx = (typeof window !== 'undefined') && (window.AudioContext || window.webkitAudioContext);
+      if (!AudioCtx) {
+        return micTracks[0];
+      }
+
+      this.cleanupMicMixer();
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') {
+        ctx.resume().catch(() => {});
+      }
+      const dest = ctx.createMediaStreamDestination();
+      const sysSrc = ctx.createMediaStreamSource(new MediaStream([sysTracks[0]]));
+      const micSrc = ctx.createMediaStreamSource(new MediaStream([micTracks[0]]));
+      sysSrc.connect(dest);
+      micSrc.connect(dest);
+      this.micMixCtx = ctx;
+      return dest.stream.getAudioTracks()[0] || micTracks[0];
+    }
+
+    async syncBroadcastAudioTrack() {
+      if (!this.isBroadcasting || !this.localStream) return;
+
+      const targetTrack = this.buildMixedAudioTrack();
+      const currentAudioTracks = this.localStream.getAudioTracks();
+      const hadAudio = currentAudioTracks.length > 0;
+      for (const oldT of currentAudioTracks) {
+        if (oldT !== targetTrack) {
+          this.localStream.removeTrack(oldT);
+        }
+      }
+      if (targetTrack && !this.localStream.getAudioTracks().includes(targetTrack)) {
+        this.localStream.addTrack(targetTrack);
+      }
+
+      // Update active WebRTC peer connections cleanly (renegotiate only if audio track was newly added)
+      let needsRenegotiate = false;
+      for (const [peerId, pc] of this.peerConnections.entries()) {
+        const audioSender = pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
+        if (audioSender && typeof audioSender.replaceTrack === 'function') {
+          await audioSender.replaceTrack(targetTrack).catch(() => {});
+        } else if (targetTrack && !hadAudio) {
+          needsRenegotiate = true;
+        }
+        if (needsRenegotiate) {
+          this.createOfferForPeer(peerId, { force: true }).catch(() => {});
+        }
+      }
+
+      // Restart active MSE recorders so they include/exclude live mixed audio cleanly
+      for (const [viewerId, session] of this.mseRecorders.entries()) {
+        if (!session.disposed) {
+          this.scheduleMseGenerationRestart(viewerId, session.bitrate, !targetTrack);
+        }
+      }
+    }
+
     async beginBroadcastStream(stream, participantsOrGetter, mode) {
       this.clearViewerTimers();
       this.hasRenderedRemoteVideo = false;
@@ -818,6 +1059,18 @@
       this.stopRelayLoop();
       this.relayViewers.clear();
       this.closeAllConnections();
+      this.cleanupMicMixer();
+
+      this.rawAudioTracks = stream.getAudioTracks().slice();
+      if (this.micEnabled) {
+        const mixedAudio = this.buildMixedAudioTrack();
+        for (const t of stream.getAudioTracks()) {
+          if (t !== mixedAudio) stream.removeTrack(t);
+        }
+        if (mixedAudio && !stream.getAudioTracks().includes(mixedAudio)) {
+          stream.addTrack(mixedAudio);
+        }
+      }
 
       this.localStream = stream;
       this.broadcastMode = mode;
@@ -865,6 +1118,14 @@
       this.stopRelayLoop();
       this.relayViewers.clear();
       this.closeAllConnections();
+      this.cleanupMicMixer();
+
+      if (this.rawAudioTracks && this.rawAudioTracks.length > 0) {
+        this.rawAudioTracks.forEach((track) => {
+          try { track.stop(); } catch (e) {}
+        });
+        this.rawAudioTracks = [];
+      }
 
       if (this.localStream) {
         this.localStream.getTracks().forEach((track) => {
@@ -889,6 +1150,9 @@
     }
 
     reset() {
+      this.micEnabled = false;
+      this.stopMicrophoneTrack();
+      this.cleanupMicMixer();
       if (this.isBroadcasting || this.localStream) {
         this.stopScreenShare();
       }
@@ -1124,6 +1388,8 @@
 
       this.pendingOffers.add(targetSocketId);
       try {
+        await this.loadIceConfig();
+        if (!this.isBroadcasting || !this.localStream) return;
         const pc = this.createPeerConnection(targetSocketId);
         const peerCount = Math.max(1, this.peerConnections.size);
         const targetBitrate = Math.max(850000, Math.floor(2000000 / peerCount));
@@ -1286,6 +1552,7 @@
       if (typeof pc.getStats !== 'function') return;
 
       let checks = 0;
+      let prevBytes = 0;
       const poll = async () => {
         this.p2pPromotionTimers.delete(sharerSocketId);
         if (this.isBroadcasting || this.hasRenderedRemoteVideo || !this.isRelayActive) return;
@@ -1294,15 +1561,20 @@
         try {
           const stats = await pc.getStats();
           let hasFrames = false;
+          let bytesNow = 0;
           stats.forEach((report) => {
             if (report.type === 'inbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
-              if ((report.framesDecoded && report.framesDecoded > 0) || (report.bytesReceived && report.bytesReceived > 4096)) {
+              if (report.bytesReceived) bytesNow += report.bytesReceived;
+              if (report.framesDecoded && report.framesDecoded > 0) {
                 hasFrames = true;
               }
             }
           });
 
-          if (hasFrames && this.remoteStream && this.remoteStream.getVideoTracks().length > 0 && this.onStreamActive) {
+          const flowing = hasFrames || (prevBytes > 0 && bytesNow - prevBytes >= 2048);
+          prevBytes = bytesNow;
+
+          if (flowing && pc.connectionState === 'connected' && this.remoteStream && this.remoteStream.getVideoTracks().length > 0 && this.onStreamActive) {
             console.log(`[WebRTC] Late P2P stream active from ${sharerSocketId}; upgrading from relay to direct P2P HD!`);
             this.onStreamActive(
               this.remoteStream,
@@ -1315,7 +1587,7 @@
         } catch (e) {}
 
         checks++;
-        if (checks < 8) {
+        if (checks < 10) {
           this.p2pPromotionTimers.set(sharerSocketId, setTimeout(poll, 450));
         }
       };
@@ -1340,6 +1612,7 @@
           this.remoteStream = null;
         }
 
+        await this.loadIceConfig();
         pc = this.createPeerConnection(fromSocketId);
 
         const sdpString = typeof signalData.sdp === 'string' ? signalData.sdp : (signalData.sdp?.sdp || '');
@@ -1455,4 +1728,5 @@
   }
 
   window.ScreenShareManager = new ScreenShareManager();
+  window.ScreenShareManager.loadIceConfig();
 })(window);

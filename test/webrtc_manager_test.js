@@ -142,6 +142,8 @@ function loadScreenShareManager() {
     console,
     setTimeout,
     clearTimeout,
+    setInterval,
+    clearInterval,
     fetch: async () => ({ ok: false }),
     navigator: {
       userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36',
