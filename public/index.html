@@ -418,8 +418,9 @@
                 </div>
               </div>
 
-              <!-- Hidden File Input for Room Media/File Uploads -->
+              <!-- Hidden File Inputs for Room Media/File Uploads & Instant Movie Stream -->
               <input type="file" id="roomFileInput" class="hidden" aria-label="Upload file to room">
+              <input type="file" id="instantMovieInput" class="hidden" accept="video/*,.mkv,.mp4,.webm,.mov,.m4v" aria-label="Stream local movie without uploading">
 
               <!-- Floating Modern Glassmorphic Action Dock -->
               <div class="stage-dock" id="stageDock">
@@ -574,14 +575,19 @@
             <!-- TAB PANE 2: SHARED MEDIA & FILES -->
             <div id="mediaTab" class="tab-pane">
               <div class="media-upload-box">
-                <button type="button" id="btnTabUploadFile" class="btn btn-primary btn-block btn-sm">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="btn-icon">
-                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                    <polyline points="17 8 12 3 7 8"></polyline>
-                    <line x1="12" y1="3" x2="12" y2="15"></line>
-                  </svg>
-                  <span>Upload Video, Photo, PDF or Any File</span>
-                </button>
+                <div class="media-upload-actions">
+                  <button type="button" id="btnTabUploadFile" class="btn btn-primary btn-block btn-sm">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="btn-icon">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                      <polyline points="17 8 12 3 7 8"></polyline>
+                      <line x1="12" y1="3" x2="12" y2="15"></line>
+                    </svg>
+                    <span>Fast Upload (Any File / Movie)</span>
+                  </button>
+                  <button type="button" id="btnTabInstantMovie" class="btn btn-secondary btn-block btn-sm" title="Stream large local movie/video immediately without waiting for upload">
+                    <span>⚡ Instant Watch Movie (0s Upload Wait)</span>
+                  </button>
+                </div>
                 <div id="uploadProgressWrap" class="upload-progress-wrap hidden">
                   <div class="upload-progress-label">
                     <span id="uploadProgressName">Uploading...</span>
@@ -589,6 +595,10 @@
                   </div>
                   <div class="upload-progress-track">
                     <div id="uploadProgressBar" class="upload-progress-bar"></div>
+                  </div>
+                  <div class="upload-progress-stats">
+                    <span id="uploadProgressStats">Preparing...</span>
+                    <button type="button" id="btnCancelUpload" class="btn btn-danger-outline btn-xs">Cancel</button>
                   </div>
                 </div>
               </div>

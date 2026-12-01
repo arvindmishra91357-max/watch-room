@@ -198,12 +198,81 @@ app.get('/api/rooms/:roomId', (req, res) => {
   }
 });
 
-// Upload media or any file to a room
+// Upload media or any file to a room (shared finalizer + parallel chunked upload for huge files)
+const TMP_UPLOADS_DIR = path.join(UPLOADS_DIR, '_tmp');
+if (!fs.existsSync(TMP_UPLOADS_DIR)) {
+  fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
+}
+const activeChunkUploads = new Map();
+
+function sanitizeStoredFileName(originalName = 'file') {
+  const ext = path.extname(originalName || '').slice(0, 16);
+  const base = path.basename(originalName || 'file', ext).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60) || 'file';
+  return `${Date.now()}-${uuidv4().slice(0, 8)}-${base}${ext}`;
+}
+
+function finalizeUploadedMedia({ cleanRoomId, originalName, storedName, mimeType, size, uploaderId, uploaderName, autoPresent }) {
+  if (!store.getRoom(cleanRoomId)) {
+    store.createRoom(cleanRoomId, `Room ${cleanRoomId.toUpperCase()}`, uploaderId, uploaderName);
+  }
+
+  const cleanUploaderId = String(uploaderId || 'guest').trim();
+  const cleanUploaderName = String(uploaderName || 'Member').trim().slice(0, 30);
+  const category = categorizeMedia(mimeType, originalName);
+
+  const mediaItem = {
+    id: uuidv4(),
+    roomId: cleanRoomId,
+    name: String(originalName || 'Uploaded file').slice(0, 140),
+    storedName,
+    mimeType: mimeType || 'application/octet-stream',
+    category,
+    size: Number(size) || 0,
+    url: `/uploads/${encodeURIComponent(cleanRoomId)}/${encodeURIComponent(storedName)}`,
+    uploaderId: cleanUploaderId,
+    uploaderName: cleanUploaderName,
+    uploadedAt: new Date().toISOString()
+  };
+
+  store.addMedia(cleanRoomId, mediaItem);
+  io.to(cleanRoomId).emit('media:uploaded', mediaItem);
+
+  const sysMsg = store.addMessage(cleanRoomId, {
+    id: uuidv4(),
+    senderId: 'system',
+    senderName: 'System',
+    text: `${cleanUploaderName} uploaded ${mediaItem.name}`,
+    timestamp: new Date().toISOString()
+  });
+  io.to(cleanRoomId).emit('chat:message', sysMsg);
+
+  let activeMedia = store.getActiveMedia(cleanRoomId);
+  if (autoPresent) {
+    if (store.getScreenSharer(cleanRoomId)) {
+      store.setScreenSharer(cleanRoomId, null);
+      io.to(cleanRoomId).emit('screen:stopped');
+      io.to(cleanRoomId).emit('room:participants-updated', store.getParticipants(cleanRoomId));
+    }
+    activeMedia = store.setActiveMedia(cleanRoomId, {
+      mediaId: mediaItem.id,
+      presenterId: cleanUploaderId,
+      presenterName: cleanUploaderName,
+      isPlaying: category === 'video' || category === 'audio',
+      currentTime: 0,
+      playbackRate: 1,
+      updatedAt: new Date().toISOString()
+    });
+    io.to(cleanRoomId).emit('media:presented', { media: mediaItem, activeMedia });
+  }
+
+  return { mediaItem, activeMedia };
+}
+
 app.post('/api/rooms/:roomId/upload', (req, res) => {
   uploadMiddleware.single('file')(req, res, (err) => {
     if (err) {
       const msg = err.code === 'LIMIT_FILE_SIZE'
-        ? 'File is too large (max 200 MB).'
+        ? 'Single-POST limit exceeded; use chunked upload.'
         : (err.message || 'Upload failed.');
       return res.status(400).json({ success: false, error: msg });
     }
@@ -214,59 +283,16 @@ app.post('/api/rooms/:roomId/upload', (req, res) => {
         return res.status(400).json({ success: false, error: 'Room ID and file are required.' });
       }
 
-      if (!store.getRoom(cleanRoomId)) {
-        store.createRoom(cleanRoomId, `Room ${cleanRoomId.toUpperCase()}`, req.body.uploaderId, req.body.uploaderName);
-      }
-
-      const uploaderId = String(req.body.uploaderId || 'guest').trim();
-      const uploaderName = String(req.body.uploaderName || 'Member').trim().slice(0, 30);
-      const autoPresent = req.body.autoPresent === 'true';
-      const category = categorizeMedia(req.file.mimetype, req.file.originalname);
-
-      const mediaItem = {
-        id: uuidv4(),
-        roomId: cleanRoomId,
-        name: String(req.file.originalname || 'Uploaded file').slice(0, 140),
+      const { mediaItem, activeMedia } = finalizeUploadedMedia({
+        cleanRoomId,
+        originalName: req.file.originalname,
         storedName: req.file.filename,
-        mimeType: req.file.mimetype || 'application/octet-stream',
-        category,
+        mimeType: req.file.mimetype,
         size: req.file.size,
-        url: `/uploads/${encodeURIComponent(cleanRoomId)}/${encodeURIComponent(req.file.filename)}`,
-        uploaderId,
-        uploaderName,
-        uploadedAt: new Date().toISOString()
-      };
-
-      store.addMedia(cleanRoomId, mediaItem);
-      io.to(cleanRoomId).emit('media:uploaded', mediaItem);
-
-      const sysMsg = store.addMessage(cleanRoomId, {
-        id: uuidv4(),
-        senderId: 'system',
-        senderName: 'System',
-        text: `${uploaderName} uploaded ${mediaItem.name}`,
-        timestamp: new Date().toISOString()
+        uploaderId: req.body.uploaderId,
+        uploaderName: req.body.uploaderName,
+        autoPresent: req.body.autoPresent === 'true'
       });
-      io.to(cleanRoomId).emit('chat:message', sysMsg);
-
-      let activeMedia = store.getActiveMedia(cleanRoomId);
-      if (autoPresent) {
-        if (store.getScreenSharer(cleanRoomId)) {
-          store.setScreenSharer(cleanRoomId, null);
-          io.to(cleanRoomId).emit('screen:stopped');
-          io.to(cleanRoomId).emit('room:participants-updated', store.getParticipants(cleanRoomId));
-        }
-        activeMedia = store.setActiveMedia(cleanRoomId, {
-          mediaId: mediaItem.id,
-          presenterId: uploaderId,
-          presenterName: uploaderName,
-          isPlaying: category === 'video' || category === 'audio',
-          currentTime: 0,
-          playbackRate: 1,
-          updatedAt: new Date().toISOString()
-        });
-        io.to(cleanRoomId).emit('media:presented', { media: mediaItem, activeMedia });
-      }
 
       res.status(201).json({
         success: true,
@@ -278,6 +304,164 @@ app.post('/api/rooms/:roomId/upload', (req, res) => {
       res.status(500).json({ success: false, error: 'Failed to process uploaded file.' });
     }
   });
+});
+
+// Initialize parallel chunked upload (supports multi-GB files with zero RAM spike)
+app.post('/api/rooms/:roomId/upload/init', (req, res) => {
+  try {
+    const cleanRoomId = String(req.params.roomId || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    const { fileName, fileSize, mimeType, totalChunks, uploaderId, uploaderName, autoPresent } = req.body || {};
+
+    if (!cleanRoomId || !fileName || !Number.isFinite(Number(totalChunks)) || Number(totalChunks) < 1) {
+      return res.status(400).json({ success: false, error: 'Invalid upload initialization payload.' });
+    }
+
+    const maxBytes = 4 * 1024 * 1024 * 1024; // 4 GB ceiling
+    if (Number(fileSize) > maxBytes) {
+      return res.status(400).json({ success: false, error: 'File exceeds 4 GB maximum limit.' });
+    }
+
+    const uploadId = uuidv4();
+    const tmpDir = path.join(TMP_UPLOADS_DIR, uploadId);
+    fs.mkdirSync(tmpDir, { recursive: true });
+
+    activeChunkUploads.set(uploadId, {
+      uploadId,
+      roomId: cleanRoomId,
+      fileName: String(fileName).slice(0, 140),
+      storedName: sanitizeStoredFileName(fileName),
+      mimeType: String(mimeType || 'application/octet-stream'),
+      fileSize: Number(fileSize) || 0,
+      totalChunks: Number(totalChunks),
+      uploaderId: String(uploaderId || 'guest').trim(),
+      uploaderName: String(uploaderName || 'Member').trim().slice(0, 30),
+      autoPresent: Boolean(autoPresent),
+      tmpDir,
+      createdAt: Date.now()
+    });
+
+    res.status(201).json({ success: true, uploadId });
+  } catch (err) {
+    console.error('[API] upload/init error:', err);
+    res.status(500).json({ success: false, error: 'Failed to initialize upload.' });
+  }
+});
+
+// Upload individual raw binary chunk (called in parallel from client)
+app.put(
+  '/api/rooms/:roomId/upload/:uploadId/chunk/:index',
+  express.raw({ type: 'application/octet-stream', limit: '16mb' }),
+  async (req, res) => {
+    try {
+      const { uploadId, index } = req.params;
+      const session = activeChunkUploads.get(uploadId);
+      if (!session) {
+        return res.status(404).json({ success: false, error: 'Upload session not found.' });
+      }
+
+      const chunkIdx = Number(index);
+      if (!Number.isInteger(chunkIdx) || chunkIdx < 0 || chunkIdx >= session.totalChunks) {
+        return res.status(400).json({ success: false, error: 'Invalid chunk index.' });
+      }
+
+      if (!Buffer.isBuffer(req.body)) {
+        return res.status(400).json({ success: false, error: 'Chunk binary payload missing.' });
+      }
+
+      const chunkPath = path.join(session.tmpDir, `${chunkIdx}.part`);
+      await fs.promises.writeFile(chunkPath, req.body);
+
+      res.json({ success: true, index: chunkIdx, bytes: req.body.length });
+    } catch (err) {
+      console.error('[API] chunk upload error:', err);
+      res.status(500).json({ success: false, error: 'Failed to store chunk.' });
+    }
+  }
+);
+
+// Assemble chunks sequentially via streaming writeStream (low memory, fast I/O)
+app.post('/api/rooms/:roomId/upload/:uploadId/complete', async (req, res) => {
+  const { uploadId } = req.params;
+  const session = activeChunkUploads.get(uploadId);
+  if (!session) {
+    return res.status(404).json({ success: false, error: 'Upload session not found.' });
+  }
+
+  try {
+    const roomDir = path.join(UPLOADS_DIR, session.roomId);
+    await fs.promises.mkdir(roomDir, { recursive: true });
+    const finalPath = path.join(roomDir, session.storedName);
+
+    const writeStream = fs.createWriteStream(finalPath);
+    const writeStreamError = new Promise((_, reject) => {
+      writeStream.once('error', reject);
+    });
+    let assembledBytes = 0;
+
+    for (let i = 0; i < session.totalChunks; i++) {
+      const chunkPath = path.join(session.tmpDir, `${i}.part`);
+      if (!fs.existsSync(chunkPath)) {
+        writeStream.destroy();
+        if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
+        return res.status(400).json({ success: false, error: `Missing chunk ${i}` });
+      }
+
+      await Promise.race([
+        writeStreamError,
+        new Promise((resolve, reject) => {
+          const readStream = fs.createReadStream(chunkPath);
+          readStream.on('data', (chunk) => {
+            assembledBytes += chunk.length;
+          });
+          readStream.on('error', reject);
+          readStream.on('end', resolve);
+          readStream.pipe(writeStream, { end: false });
+        })
+      ]);
+    }
+
+    await Promise.race([
+      writeStreamError,
+      new Promise((resolve) => {
+        writeStream.once('finish', resolve);
+        writeStream.end();
+      })
+    ]);
+
+    await fs.promises.rm(session.tmpDir, { recursive: true, force: true });
+    activeChunkUploads.delete(uploadId);
+
+    const { mediaItem, activeMedia } = finalizeUploadedMedia({
+      cleanRoomId: session.roomId,
+      originalName: session.fileName,
+      storedName: session.storedName,
+      mimeType: session.mimeType,
+      size: assembledBytes || session.fileSize,
+      uploaderId: session.uploaderId,
+      uploaderName: session.uploaderName,
+      autoPresent: session.autoPresent
+    });
+
+    res.status(201).json({
+      success: true,
+      media: mediaItem,
+      activeMedia
+    });
+  } catch (err) {
+    console.error('[API] upload/complete error:', err);
+    res.status(500).json({ success: false, error: 'Failed to assemble uploaded file.' });
+  }
+});
+
+// Cancel & clean up an in-progress chunked upload
+app.delete('/api/rooms/:roomId/upload/:uploadId', async (req, res) => {
+  const { uploadId } = req.params;
+  const session = activeChunkUploads.get(uploadId);
+  if (session) {
+    activeChunkUploads.delete(uploadId);
+    await fs.promises.rm(session.tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+  res.json({ success: true });
 });
 
 // List uploaded media in a room

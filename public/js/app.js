@@ -15,6 +15,9 @@
   let roomMediaList = [];
   let currentActiveMedia = null;
   let isApplyingRemoteSync = false;
+  let activeUploadState = null;
+  let localInstantMovieUrl = null;
+  let isLocalInstantMovie = false;
 
   // DOM Elements - Global & Header
   const lobbyView = document.getElementById('lobbyView');
@@ -74,6 +77,7 @@
   const emptyStateUploadBtn = document.getElementById('emptyStateUploadBtn');
   const emptyMobileNote = document.getElementById('emptyMobileNote');
   const roomFileInput = document.getElementById('roomFileInput');
+  const instantMovieInput = document.getElementById('instantMovieInput');
   const videoFloatingControls = document.getElementById('videoFloatingControls');
   const btnSwitchCamera = document.getElementById('btnSwitchCamera');
   const btnToggleFullscreen = document.getElementById('btnToggleFullscreen');
@@ -109,10 +113,13 @@
   const chatTabUnreadBadge = document.getElementById('chatTabUnreadBadge');
   const mediaTabCount = document.getElementById('mediaTabCount');
   const btnTabUploadFile = document.getElementById('btnTabUploadFile');
+  const btnTabInstantMovie = document.getElementById('btnTabInstantMovie');
   const uploadProgressWrap = document.getElementById('uploadProgressWrap');
   const uploadProgressName = document.getElementById('uploadProgressName');
   const uploadProgressPct = document.getElementById('uploadProgressPct');
   const uploadProgressBar = document.getElementById('uploadProgressBar');
+  const uploadProgressStats = document.getElementById('uploadProgressStats');
+  const btnCancelUpload = document.getElementById('btnCancelUpload');
   const mediaEmptyNotice = document.getElementById('mediaEmptyNotice');
   const mediaFilesList = document.getElementById('mediaFilesList');
   const participantsTabCount = document.getElementById('participantsTabCount');
@@ -460,12 +467,29 @@
     mainScreenVideo.addEventListener('playing', markRemoteVideoReady);
     mainScreenVideo.addEventListener('resize', markRemoteVideoReady);
 
+    ScreenShareManager.onBeforeStopMediaStream = () => {
+      if (isLocalInstantMovie) {
+        isLocalInstantMovie = false;
+        if (localInstantMovieUrl) {
+          URL.revokeObjectURL(localInstantMovieUrl);
+          localInstantMovieUrl = null;
+        }
+        hideSharedMediaStage();
+      }
+    };
+
     ScreenShareManager.init(sock, {
       onStreamActive: (stream, sharerInfo, isLocal, meta = {}) => {
         isSharingLocalScreen = isLocal;
         activeSharerLabel = sharerInfo.userName || 'Presenter';
 
         if (!isLocal && stream.getVideoTracks().length === 0) {
+          return;
+        }
+
+        // In local instant-movie mode, keep the interactive <video controls> player visible on presenter
+        if (isLocal && sharerInfo.mode === 'media') {
+          updateShareButtonState(true);
           return;
         }
 
@@ -669,60 +693,307 @@
     return '📦';
   }
 
-  function uploadFileToRoom(file, { autoPresent = true } = {}) {
+  function formatDuration(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return '';
+    const s = Math.round(seconds);
+    if (s < 60) return `${s}s left`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    if (m < 60) return `${m}m ${rem}s left`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}m left`;
+  }
+
+  function updateUploadProgressUI({ fileName, loadedBytes, totalBytes, startTime, statusText }) {
+    if (!uploadProgressWrap) return;
+    uploadProgressWrap.classList.remove('hidden');
+    uploadProgressName.textContent = fileName;
+    const pct = totalBytes > 0 ? Math.min(100, Math.round((loadedBytes / totalBytes) * 100)) : 0;
+    uploadProgressPct.textContent = `${pct}%`;
+    uploadProgressBar.style.width = `${pct}%`;
+
+    if (uploadProgressStats) {
+      if (statusText) {
+        uploadProgressStats.textContent = statusText;
+      } else {
+        const elapsedSec = Math.max(0.2, (Date.now() - startTime) / 1000);
+        const speedBps = loadedBytes / elapsedSec;
+        const remainingBytes = Math.max(0, totalBytes - loadedBytes);
+        const etaSec = speedBps > 0 ? remainingBytes / speedBps : -1;
+        const speedStr = `${formatFileSize(speedBps)}/s`;
+        const etaStr = etaSec >= 0 ? ` • ${formatDuration(etaSec)}` : '';
+        uploadProgressStats.textContent = `${formatFileSize(loadedBytes)} / ${formatFileSize(totalBytes)} • ${speedStr}${etaStr}`;
+      }
+    }
+  }
+
+  function hideUploadProgressUI() {
+    if (uploadProgressWrap) {
+      uploadProgressWrap.classList.add('hidden');
+    }
+    if (uploadProgressStats) {
+      uploadProgressStats.textContent = '';
+    }
+    activeUploadState = null;
+  }
+
+  async function uploadFileToRoom(file, { autoPresent = true } = {}) {
     if (!file || !currentRoomId) {
       showToast('Join a room first before uploading.', 'error');
       return;
     }
 
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('uploaderId', UserStorage.getUserId());
-    formData.append('uploaderName', UserStorage.getSavedUsername() || 'Member');
-    formData.append('autoPresent', autoPresent ? 'true' : 'false');
-
-    if (uploadProgressWrap) {
-      uploadProgressWrap.classList.remove('hidden');
-      uploadProgressName.textContent = file.name;
-      uploadProgressPct.textContent = '0%';
-      uploadProgressBar.style.width = '0%';
+    if (activeUploadState) {
+      showToast('An upload is already in progress. Cancel it first to start another.', 'error');
+      return;
     }
 
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', `/api/rooms/${encodeURIComponent(currentRoomId)}/upload`);
+    // Open Media tab so user immediately sees upload progress, speed, and ETA
+    if (tabBtnMedia) tabBtnMedia.click();
 
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && uploadProgressWrap) {
-        const pct = Math.round((e.loaded / e.total) * 100);
-        uploadProgressPct.textContent = `${pct}%`;
-        uploadProgressBar.style.width = `${pct}%`;
-      }
+    const startTime = Date.now();
+    const state = {
+      cancelled: false,
+      uploadId: null,
+      roomId: currentRoomId,
+      xhrs: new Set()
     };
+    activeUploadState = state;
+    updateUploadProgressUI({ fileName: file.name, loadedBytes: 0, totalBytes: file.size, startTime });
 
-    xhr.onload = () => {
-      if (uploadProgressWrap) {
-        uploadProgressWrap.classList.add('hidden');
-      }
-      try {
-        const data = JSON.parse(xhr.responseText);
-        if (xhr.status >= 200 && xhr.status < 300 && data.success) {
-          showToast(`Uploaded ${file.name}!`, 'success');
-        } else {
-          showToast(data.error || 'Upload failed.', 'error');
+    // For tiny files <= 2 MB, single direct POST is fastest (1 round-trip)
+    const CHUNK_THRESHOLD = 2 * 1024 * 1024;
+    if (file.size <= CHUNK_THRESHOLD) {
+      const formData = new FormData();
+      formData.append('file', file);
+      formData.append('uploaderId', UserStorage.getUserId());
+      formData.append('uploaderName', UserStorage.getSavedUsername() || 'Member');
+      formData.append('autoPresent', autoPresent ? 'true' : 'false');
+
+      const xhr = new XMLHttpRequest();
+      state.xhrs.add(xhr);
+      xhr.open('POST', `/api/rooms/${encodeURIComponent(currentRoomId)}/upload`);
+      xhr.upload.onprogress = (e) => {
+        if (e.lengthComputable && !state.cancelled) {
+          updateUploadProgressUI({ fileName: file.name, loadedBytes: e.loaded, totalBytes: e.total, startTime });
         }
-      } catch (err) {
-        showToast('Upload failed.', 'error');
-      }
-    };
+      };
+      xhr.onload = () => {
+        hideUploadProgressUI();
+        if (state.cancelled) return;
+        try {
+          const data = JSON.parse(xhr.responseText);
+          if (xhr.status >= 200 && xhr.status < 300 && data.success) {
+            showToast(`Uploaded ${file.name}!`, 'success');
+          } else {
+            showToast(data.error || 'Upload failed.', 'error');
+          }
+        } catch (err) {
+          showToast('Upload failed.', 'error');
+        }
+      };
+      xhr.onerror = () => {
+        hideUploadProgressUI();
+        if (!state.cancelled) showToast('Network error while uploading file.', 'error');
+      };
+      xhr.send(formData);
+      return;
+    }
 
-    xhr.onerror = () => {
-      if (uploadProgressWrap) {
-        uploadProgressWrap.classList.add('hidden');
-      }
-      showToast('Network error while uploading file.', 'error');
-    };
+    // Parallel Binary Chunked Upload for large files (4 concurrent streams + auto-retry)
+    try {
+      const chunkSize = file.size > 100 * 1024 * 1024 ? 4 * 1024 * 1024 : 2 * 1024 * 1024;
+      const totalChunks = Math.ceil(file.size / chunkSize);
+      const concurrency = Math.min(4, totalChunks);
 
-    xhr.send(formData);
+      const initRes = await fetch(`/api/rooms/${encodeURIComponent(state.roomId)}/upload/init`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileName: file.name,
+          fileSize: file.size,
+          mimeType: file.type || 'application/octet-stream',
+          totalChunks,
+          uploaderId: UserStorage.getUserId(),
+          uploaderName: UserStorage.getSavedUsername() || 'Member',
+          autoPresent
+        })
+      });
+
+      const initData = await initRes.json();
+      if (!initRes.ok || !initData.success) {
+        throw new Error(initData.error || 'Could not initialize chunked upload.');
+      }
+      state.uploadId = initData.uploadId;
+
+      if (state.cancelled) {
+        await fetch(`/api/rooms/${encodeURIComponent(state.roomId)}/upload/${encodeURIComponent(state.uploadId)}`, { method: 'DELETE' }).catch(() => {});
+        hideUploadProgressUI();
+        return;
+      }
+
+      const chunkBytesLoaded = new Array(totalChunks).fill(0);
+      let nextIndex = 0;
+
+      const refreshBytesUI = () => {
+        if (state.cancelled) return;
+        let sum = 0;
+        for (let i = 0; i < totalChunks; i++) sum += chunkBytesLoaded[i];
+        updateUploadProgressUI({ fileName: file.name, loadedBytes: sum, totalBytes: file.size, startTime });
+      };
+
+      const sendChunk = (chunkIdx) => new Promise((resolve, reject) => {
+        if (state.cancelled) return reject(new Error('CANCELLED'));
+        const start = chunkIdx * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const blobSlice = file.slice(start, end);
+
+        const xhr = new XMLHttpRequest();
+        state.xhrs.add(xhr);
+        xhr.open('PUT', `/api/rooms/${encodeURIComponent(state.roomId)}/upload/${encodeURIComponent(state.uploadId)}/chunk/${chunkIdx}`);
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+        xhr.upload.onprogress = (e) => {
+          if (e.lengthComputable && !state.cancelled) {
+            chunkBytesLoaded[chunkIdx] = e.loaded;
+            refreshBytesUI();
+          }
+        };
+
+        xhr.onload = () => {
+          state.xhrs.delete(xhr);
+          if (xhr.status >= 200 && xhr.status < 300) {
+            chunkBytesLoaded[chunkIdx] = end - start;
+            refreshBytesUI();
+            resolve();
+          } else {
+            reject(new Error(`Chunk ${chunkIdx} failed (${xhr.status})`));
+          }
+        };
+
+        xhr.onerror = () => {
+          state.xhrs.delete(xhr);
+          reject(new Error(`Network error on chunk ${chunkIdx}`));
+        };
+
+        xhr.onabort = () => {
+          state.xhrs.delete(xhr);
+          reject(new Error('CANCELLED'));
+        };
+
+        xhr.send(blobSlice);
+      });
+
+      const worker = async () => {
+        while (!state.cancelled) {
+          const idx = nextIndex++;
+          if (idx >= totalChunks) return;
+
+          let attempt = 0;
+          while (attempt < 3) {
+            try {
+              await sendChunk(idx);
+              break;
+            } catch (err) {
+              if (state.cancelled || err.message === 'CANCELLED') throw err;
+              attempt++;
+              chunkBytesLoaded[idx] = 0;
+              if (attempt >= 3) throw err;
+              await new Promise((r) => setTimeout(r, 400 * attempt));
+            }
+          }
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
+      if (state.cancelled) return;
+
+      updateUploadProgressUI({
+        fileName: file.name,
+        loadedBytes: file.size,
+        totalBytes: file.size,
+        startTime,
+        statusText: 'Finalizing file on server...'
+      });
+
+      const completeRes = await fetch(`/api/rooms/${encodeURIComponent(state.roomId)}/upload/${encodeURIComponent(state.uploadId)}/complete`, {
+        method: 'POST'
+      });
+      const completeData = await completeRes.json();
+      if (!completeRes.ok || !completeData.success) {
+        throw new Error(completeData.error || 'Failed to finalize file.');
+      }
+
+      hideUploadProgressUI();
+      showToast(`Uploaded ${file.name}!`, 'success');
+    } catch (err) {
+      const wasCancelled = state.cancelled || err.message === 'CANCELLED';
+      if (state.uploadId && wasCancelled) {
+        fetch(`/api/rooms/${encodeURIComponent(state.roomId)}/upload/${encodeURIComponent(state.uploadId)}`, { method: 'DELETE' }).catch(() => {});
+      }
+      hideUploadProgressUI();
+      if (wasCancelled) {
+        showToast('Upload cancelled.', 'info');
+      } else {
+        console.error('[Upload] Parallel chunk upload error:', err);
+        showToast(err.message || 'Upload failed.', 'error');
+      }
+    }
+  }
+
+  async function startInstantLocalMovie(file) {
+    if (!file || !currentRoomId) return;
+    try {
+      if (localInstantMovieUrl) {
+        URL.revokeObjectURL(localInstantMovieUrl);
+      }
+      localInstantMovieUrl = URL.createObjectURL(file);
+      isLocalInstantMovie = true;
+
+      hideSharedMediaStage();
+      mainScreenVideo.classList.add('hidden');
+      if (relayScreenCanvas) relayScreenCanvas.classList.add('hidden');
+      noStreamPlaceholder.classList.add('hidden');
+      videoFloatingControls.classList.add('hidden');
+      presenterOverlay.classList.add('hidden');
+      sharingLiveBadge.classList.add('hidden');
+
+      sharedMediaContainer.classList.remove('hidden');
+      sharedMediaTitle.textContent = `⚡ Instant Streaming: ${file.name}`;
+      sharedMediaDownloadBtn.classList.add('hidden');
+      sharedMediaVideo.src = localInstantMovieUrl;
+      sharedMediaVideo.classList.remove('hidden');
+
+      await new Promise((resolve, reject) => {
+        const onLoaded = () => {
+          cleanup();
+          resolve();
+        };
+        const onErr = () => {
+          cleanup();
+          reject(new Error('Browser cannot play this video codec directly. Use Fast Upload instead.'));
+        };
+        const cleanup = () => {
+          sharedMediaVideo.removeEventListener('loadeddata', onLoaded);
+          sharedMediaVideo.removeEventListener('error', onErr);
+        };
+        sharedMediaVideo.addEventListener('loadeddata', onLoaded);
+        sharedMediaVideo.addEventListener('error', onErr);
+      });
+
+      await sharedMediaVideo.play().catch(() => {});
+      await ScreenShareManager.startMediaElementStream(sharedMediaVideo, () => currentParticipants);
+      showToast(`Streaming ${file.name} live with 0s upload wait!`, 'success');
+    } catch (err) {
+      isLocalInstantMovie = false;
+      if (localInstantMovieUrl) {
+        URL.revokeObjectURL(localInstantMovieUrl);
+        localInstantMovieUrl = null;
+      }
+      hideSharedMediaStage();
+      noStreamPlaceholder.classList.remove('hidden');
+      showToast(err.message || 'Could not start instant movie stream.', 'error');
+    }
   }
 
   function renderMediaFilesList() {
@@ -812,6 +1083,7 @@
     currentActiveMedia = media;
     sharedMediaContainer.classList.remove('hidden');
     sharedMediaTitle.textContent = `${media.name} (${activeState?.presenterName || media.uploaderName})`;
+    sharedMediaDownloadBtn.classList.remove('hidden');
     sharedMediaDownloadBtn.href = media.url;
     sharedMediaDownloadBtn.setAttribute('download', media.name);
 
@@ -940,6 +1212,15 @@
 
   function leaveRoom() {
     if (!currentRoomId) return;
+
+    // Abort active upload if running
+    if (activeUploadState) {
+      activeUploadState.cancelled = true;
+      for (const xhr of activeUploadState.xhrs) {
+        try { xhr.abort(); } catch (e) {}
+      }
+      hideUploadProgressUI();
+    }
 
     // Reset WebRTC & shared media state
     ScreenShareManager.reset();
@@ -1221,6 +1502,21 @@
     if (btnDockUploadMedia) btnDockUploadMedia.addEventListener('click', openFilePicker);
     if (emptyStateUploadBtn) emptyStateUploadBtn.addEventListener('click', openFilePicker);
     if (btnTabUploadFile) btnTabUploadFile.addEventListener('click', openFilePicker);
+    if (btnTabInstantMovie) {
+      btnTabInstantMovie.addEventListener('click', () => {
+        if (instantMovieInput) instantMovieInput.click();
+      });
+    }
+
+    if (btnCancelUpload) {
+      btnCancelUpload.addEventListener('click', () => {
+        if (!activeUploadState) return;
+        activeUploadState.cancelled = true;
+        for (const xhr of activeUploadState.xhrs) {
+          try { xhr.abort(); } catch (e) {}
+        }
+      });
+    }
 
     if (roomFileInput) {
       roomFileInput.addEventListener('change', (e) => {
@@ -1229,6 +1525,16 @@
           uploadFileToRoom(file, { autoPresent: true });
         }
         roomFileInput.value = '';
+      });
+    }
+
+    if (instantMovieInput) {
+      instantMovieInput.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) {
+          startInstantLocalMovie(file);
+        }
+        instantMovieInput.value = '';
       });
     }
 
@@ -1261,6 +1567,10 @@
 
     if (btnCloseSharedMedia) {
       btnCloseSharedMedia.addEventListener('click', () => {
+        if (isLocalInstantMovie) {
+          ScreenShareManager.stopScreenShare();
+          return;
+        }
         if (socket && currentRoomId) {
           socket.emit('media:close');
         }

@@ -492,6 +492,25 @@
       }
     }
 
+    /**
+     * Stream a local <video> element directly to all room peers without uploading the file
+     */
+    async startMediaElementStream(videoEl, participantsOrGetter = []) {
+      if (!videoEl) throw new Error('Video element missing');
+      const captureFn = videoEl.captureStream || videoEl.mozCaptureStream;
+      if (typeof captureFn !== 'function') {
+        throw new Error('Instant video stream capture is not supported in this browser. Use Fast Upload instead.');
+      }
+
+      const stream = captureFn.call(videoEl);
+      if (!stream || stream.getVideoTracks().length === 0) {
+        throw new Error('Could not capture video stream from this file format. Try Fast Upload instead.');
+      }
+
+      await this.beginBroadcastStream(stream, participantsOrGetter, 'media');
+      return this.localStream;
+    }
+
     async beginBroadcastStream(stream, participantsOrGetter, mode) {
       this.clearViewerTimers();
       this.hasRenderedRemoteVideo = false;
@@ -559,6 +578,10 @@
           } catch (e) {}
         });
         this.localStream = null;
+      }
+
+      if (this.onBeforeStopMediaStream) {
+        try { this.onBeforeStopMediaStream(); } catch (e) {}
       }
 
       if (this.socket) {

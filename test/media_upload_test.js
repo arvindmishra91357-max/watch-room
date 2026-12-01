@@ -67,9 +67,68 @@ async function runMediaUploadTest() {
   const deleted = await deletedPromise;
   assert.strictEqual(deleted.mediaId, body.media.id);
 
+  // Test parallel chunked upload (5 MB split across 3 parallel binary chunks)
+  const totalSize = 5 * 1024 * 1024;
+  const chunkSize = 2 * 1024 * 1024;
+  const bigBuf = Buffer.alloc(totalSize);
+  for (let i = 0; i < totalSize; i += 4096) {
+    bigBuf[i] = (i / 4096) & 0xff;
+  }
+  const totalChunks = Math.ceil(totalSize / chunkSize);
+
+  const initRes = await fetch(`${serverUrl}/api/rooms/${roomId}/upload/init`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fileName: 'big_movie.mkv',
+      fileSize: totalSize,
+      mimeType: 'video/x-matroska',
+      totalChunks,
+      uploaderId: 'u1',
+      uploaderName: 'Arvind',
+      autoPresent: true
+    })
+  });
+  const initJson = await initRes.json();
+  assert.strictEqual(initRes.status, 201);
+  assert.strictEqual(initJson.success, true);
+
+  // Upload chunks out-of-order in parallel to prove concurrency safety
+  await Promise.all([2, 0, 1].map(async (idx) => {
+    const slice = bigBuf.subarray(idx * chunkSize, Math.min(totalSize, (idx + 1) * chunkSize));
+    const putRes = await fetch(`${serverUrl}/api/rooms/${roomId}/upload/${initJson.uploadId}/chunk/${idx}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: slice
+    });
+    const putJson = await putRes.json();
+    assert.strictEqual(putJson.success, true);
+  }));
+
+  const chunkPresented = new Promise((res) => user2.once('media:presented', res));
+  const compRes = await fetch(`${serverUrl}/api/rooms/${roomId}/upload/${initJson.uploadId}/complete`, { method: 'POST' });
+  const compJson = await compRes.json();
+  assert.strictEqual(compRes.status, 201);
+  assert.strictEqual(compJson.success, true);
+  assert.strictEqual(compJson.media.category, 'video');
+  assert.strictEqual(compJson.media.size, totalSize);
+
+  const presentedBig = await chunkPresented;
+  assert.strictEqual(presentedBig.media.id, compJson.media.id);
+
+  // Verify downloaded assembled bytes match byte-for-byte
+  const dlRes = await fetch(`${serverUrl}${compJson.media.url}`);
+  const dlBuf = Buffer.from(await dlRes.arrayBuffer());
+  assert.strictEqual(Buffer.compare(bigBuf, dlBuf), 0, 'Assembled chunked file must match original byte-for-byte');
+
+  // Cleanup chunked test file
+  const deletedBig = new Promise((res) => user2.once('media:deleted', res));
+  user1.emit('media:delete', { mediaId: compJson.media.id });
+  await deletedBig;
+
   user1.disconnect();
   user2.disconnect();
-  console.log('✓ ALL SHARED MEDIA UPLOAD & SYNC TESTS PASSED!');
+  console.log('✓ ALL SHARED MEDIA & PARALLEL CHUNKED UPLOAD TESTS PASSED!');
 }
 
 runMediaUploadTest().catch((err) => {
