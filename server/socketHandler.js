@@ -299,7 +299,7 @@ function setupSocket(io) {
       }
     });
 
-    socket.on('screen:relay-mse-chunk', ({ targetSocketId, mimeType, seq, chunk } = {}) => {
+    socket.on('screen:relay-mse-chunk', ({ targetSocketId, mimeType, gen, seq, sentAt, chunk } = {}) => {
       try {
         if (!targetSocketId || !chunk) return;
         const currentSharer = store.getScreenSharer(socket.data.roomId);
@@ -308,11 +308,31 @@ function setupSocket(io) {
         io.to(targetSocketId).emit('screen:relay-mse-chunk', {
           fromSocketId: socket.id,
           mimeType,
+          gen: Number.isFinite(gen) ? gen : 0,
           seq,
+          sentAt,
           chunk
         });
       } catch (err) {
         console.error('[Socket] screen:relay-mse-chunk error:', err);
+      }
+    });
+
+    socket.on('screen:relay-mse-ack', ({ sharerSocketId, gen, seq, echoedSentAt, bufferedLagMs, needResync } = {}) => {
+      try {
+        const targetId = sharerSocketId || (store.getScreenSharer(socket.data.roomId)?.socketId);
+        if (!targetId || targetId === socket.id) return;
+
+        io.to(targetId).emit('screen:relay-mse-ack', {
+          viewerSocketId: socket.id,
+          gen,
+          seq,
+          echoedSentAt,
+          bufferedLagMs,
+          needResync: Boolean(needResync)
+        });
+      } catch (err) {
+        console.error('[Socket] screen:relay-mse-ack error:', err);
       }
     });
 

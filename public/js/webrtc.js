@@ -45,7 +45,9 @@
       this.viewerRelayFallbackTimer = null;
 
       // Presenter MSE MediaRecorder relay (30fps + audio) & JPEG fallback state
-      this.mseRecorders = new Map(); // viewerSocketId -> MediaRecorder
+      this.mseRecorders = new Map(); // viewerSocketId -> session { rec, gen, seq, bitrate, ... }
+      this.mseGenerations = new Map(); // viewerSocketId -> integer generation counter
+      this.p2pPromotionTimers = new Map(); // targetSocketId -> timerId
       this.relayViewers = new Map(); // viewerSocketId -> { inFlightTimestamps: number[], rttMs: number }
       this.relayLoopTimer = null;
       this.relayCapturing = false;
@@ -231,6 +233,11 @@
         }
       };
 
+      const onMseAck = (payload) => {
+        if (!payload || !payload.viewerSocketId || !this.isBroadcasting) return;
+        this.handleMseAck(payload);
+      };
+
       const onMseChunk = (payload) => {
         if (!payload || !payload.chunk) return;
         if (payload.fromSocketId !== this.currentSharerSocketId) return;
@@ -278,6 +285,7 @@
         'screen:relay-requested': onRelayRequested,
         'screen:relay-stopped': onRelayStopped,
         'screen:relay-ack': onRelayAck,
+        'screen:relay-mse-ack': onMseAck,
         'screen:relay-mse-chunk': onMseChunk,
         'screen:relay-frame': onRelayFrame
       };
@@ -287,7 +295,17 @@
       }
     }
 
-    startMseRelayForViewer(viewerSocketId, mimeType, videoOnlyFallback = false) {
+    getSocketBufferedAmount() {
+      try {
+        const ws = this.socket && this.socket.io && this.socket.io.engine && this.socket.io.engine.transport && this.socket.io.engine.transport.ws;
+        if (ws && typeof ws.bufferedAmount === 'number') {
+          return ws.bufferedAmount;
+        }
+      } catch (e) {}
+      return 0;
+    }
+
+    startMseRelayForViewer(viewerSocketId, mimeType, videoOnlyFallback = false, bitrateOverride = 900000) {
       this.stopMseRecorderForViewer(viewerSocketId);
       if (!this.localStream || !this.isBroadcasting) return;
 
@@ -300,21 +318,41 @@
         ? (this.pickRecorderMimeType(recordStream) || 'video/webm')
         : mimeType;
 
+      const targetBitrate = Math.max(320000, Math.min(1400000, bitrateOverride || 900000));
+      const gen = (this.mseGenerations.get(viewerSocketId) || 0) + 1;
+      this.mseGenerations.set(viewerSocketId, gen);
+
       try {
         const rec = new MediaRecorder(recordStream, {
           mimeType: effectiveMime,
-          videoBitsPerSecond: 1800000
+          videoBitsPerSecond: targetBitrate
         });
-        let seq = 0;
         let gotFirstChunk = false;
 
+        const session = {
+          viewerSocketId,
+          rec,
+          gen,
+          seq: 0,
+          bitrate: targetBitrate,
+          videoOnly: useVideoOnly,
+          mimeType: effectiveMime,
+          sentTimestamps: new Map(),
+          pipeRttMs: 0,
+          startedAt: Date.now(),
+          healthySince: Date.now(),
+          stallTimer: null,
+          restartTimer: null,
+          disposed: false
+        };
+
         // If audio track is silent/suspended, vp8,opus can stall waiting for audio samples;
-        // auto-switch to video-only vp8 after 600ms so video ALWAYS starts immediately.
+        // auto-switch to video-only vp8 after 650ms so video ALWAYS starts immediately.
         const stallTimer = setTimeout(() => {
-          if (gotFirstChunk || !this.isBroadcasting || this.mseRecorders.get(viewerSocketId) !== rec) return;
+          if (gotFirstChunk || session.disposed || !this.isBroadcasting || this.mseRecorders.get(viewerSocketId) !== session) return;
           if (!useVideoOnly) {
             console.warn('[Relay] Audio+Video MediaRecorder stalled (silent audio track); switching to video-only 30fps MSE.');
-            this.startMseRelayForViewer(viewerSocketId, effectiveMime, true);
+            this.startMseRelayForViewer(viewerSocketId, effectiveMime, true, targetBitrate);
           } else {
             console.warn('[Relay] MSE MediaRecorder stalled; switching to JPEG canvas relay.');
             this.stopMseRecorderForViewer(viewerSocketId);
@@ -324,22 +362,48 @@
           }
         }, 650);
 
-        rec._stallTimer = stallTimer;
+        session.stallTimer = stallTimer;
 
         rec.ondataavailable = async (event) => {
-          if (!this.isBroadcasting || !this.socket || this.mseRecorders.get(viewerSocketId) !== rec) return;
+          if (session.disposed || !this.isBroadcasting || !this.socket || this.mseRecorders.get(viewerSocketId) !== session) return;
           if (!event.data || event.data.size === 0) return;
           if (!gotFirstChunk) {
             gotFirstChunk = true;
             clearTimeout(stallTimer);
           }
+
+          // Check real-time backpressure BEFORE queueing another chunk onto TCP WebSocket
+          const now = Date.now();
+          let oldestAgeMs = 0;
+          for (const ts of session.sentTimestamps.values()) {
+            oldestAgeMs = now - ts;
+            break;
+          }
+          const wsBuffered = this.getSocketBufferedAmount();
+          const upTimeMs = now - session.startedAt;
+
+          if (
+            upTimeMs > 2200 &&
+            (session.sentTimestamps.size >= 18 || (session.sentTimestamps.size >= 5 && oldestAgeMs > 2400) || wsBuffered > 512 * 1024)
+          ) {
+            const nextBitrate = Math.max(320000, Math.round(session.bitrate * 0.65));
+            console.warn(`[Relay] MSE backpressure detected (unacked=${session.sentTimestamps.size}, oldest=${oldestAgeMs}ms, wsBuf=${wsBuffered}B). Resetting stream at ${Math.round(nextBitrate / 1000)}kbps so viewer stays live.`);
+            this.scheduleMseGenerationRestart(viewerSocketId, nextBitrate, useVideoOnly);
+            return;
+          }
+
           try {
             const buffer = await event.data.arrayBuffer();
-            if (!this.isBroadcasting || this.mseRecorders.get(viewerSocketId) !== rec) return;
+            if (session.disposed || !this.isBroadcasting || this.mseRecorders.get(viewerSocketId) !== session) return;
+            const seq = session.seq++;
+            const sentAt = Date.now();
+            session.sentTimestamps.set(seq, sentAt);
             this.socket.emit('screen:relay-mse-chunk', {
               targetSocketId: viewerSocketId,
               mimeType: effectiveMime,
-              seq: seq++,
+              gen: session.gen,
+              seq,
+              sentAt,
               chunk: buffer
             });
           } catch (err) {}
@@ -350,7 +414,7 @@
           this.stopMseRecorderForViewer(viewerSocketId);
         };
 
-        this.mseRecorders.set(viewerSocketId, rec);
+        this.mseRecorders.set(viewerSocketId, session);
         rec.start(100);
       } catch (err) {
         console.warn('[Relay] MediaRecorder failed, falling back to JPEG relay:', err);
@@ -360,13 +424,91 @@
       }
     }
 
-    stopMseRecorderForViewer(viewerSocketId) {
-      const rec = this.mseRecorders.get(viewerSocketId);
-      if (rec) {
+    handleMseAck({ viewerSocketId, gen, seq, echoedSentAt, bufferedLagMs, needResync }) {
+      const session = this.mseRecorders.get(viewerSocketId);
+      if (!session || session.disposed || session.gen !== gen) return;
+
+      const now = Date.now();
+      for (const s of session.sentTimestamps.keys()) {
+        if (s <= seq) {
+          session.sentTimestamps.delete(s);
+        } else {
+          break;
+        }
+      }
+
+      if (echoedSentAt) {
+        const sampleRtt = Math.max(5, now - Number(echoedSentAt));
+        session.pipeRttMs = session.pipeRttMs ? Math.round(session.pipeRttMs * 0.6 + sampleRtt * 0.4) : sampleRtt;
+      }
+
+      const upTimeMs = now - session.startedAt;
+      const lagMs = Number(bufferedLagMs) || 0;
+
+      if (needResync || (upTimeMs > 2800 && (lagMs > 2500 || session.pipeRttMs > 2400))) {
+        const nextBitrate = needResync
+          ? Math.max(320000, Math.round(session.bitrate * 0.7))
+          : Math.max(320000, Math.round(session.bitrate * 0.75));
+        console.warn(`[Relay] Viewer ${viewerSocketId} requested catch-up/resync (lag=${lagMs}ms, rtt=${session.pipeRttMs}ms). Snapping stream to live @ ${Math.round(nextBitrate / 1000)}kbps.`);
+        this.scheduleMseGenerationRestart(viewerSocketId, nextBitrate, session.videoOnly);
+        return;
+      }
+
+      if (lagMs < 550 && session.pipeRttMs < 400) {
+        if (session.bitrate < 650000 && now - session.healthySince > 15000) {
+          const recovered = Math.min(900000, Math.round(session.bitrate * 1.35));
+          console.log(`[Relay] Network recovered for ${viewerSocketId}; upgrading MSE bitrate to ${Math.round(recovered / 1000)}kbps.`);
+          this.scheduleMseGenerationRestart(viewerSocketId, recovered, session.videoOnly);
+        }
+      } else {
+        session.healthySince = now;
+      }
+    }
+
+    scheduleMseGenerationRestart(viewerSocketId, nextBitrate, videoOnly) {
+      const session = this.mseRecorders.get(viewerSocketId);
+      if (!session || session.disposed || session.restartTimer) return;
+      const mime = session.mimeType;
+
+      session.disposed = true;
+      if (session.stallTimer) clearTimeout(session.stallTimer);
+      try {
+        if (session.rec && session.rec.state !== 'inactive') session.rec.stop();
+      } catch (e) {}
+
+      let attempts = 0;
+      const waitDrainAndRestart = () => {
+        if (!this.isBroadcasting || !this.localStream) {
+          this.stopMseRecorderForViewer(viewerSocketId);
+          return;
+        }
+        if (this.mseRecorders.get(viewerSocketId) !== session) return;
+
+        const wsBuffered = this.getSocketBufferedAmount();
+        if (wsBuffered > 98304 && attempts < 10) {
+          attempts++;
+          session.restartTimer = setTimeout(waitDrainAndRestart, 120);
+          return;
+        }
+
+        session.restartTimer = null;
         this.mseRecorders.delete(viewerSocketId);
-        if (rec._stallTimer) clearTimeout(rec._stallTimer);
+        this.startMseRelayForViewer(viewerSocketId, mime, videoOnly, nextBitrate);
+      };
+
+      session.restartTimer = setTimeout(waitDrainAndRestart, 180);
+    }
+
+    stopMseRecorderForViewer(viewerSocketId) {
+      const session = this.mseRecorders.get(viewerSocketId);
+      if (session) {
+        session.disposed = true;
+        this.mseRecorders.delete(viewerSocketId);
+        if (session.stallTimer) clearTimeout(session.stallTimer);
+        if (session.restartTimer) clearTimeout(session.restartTimer);
+        session.sentTimestamps.clear();
         try {
-          if (rec.state !== 'inactive') rec.stop();
+          if (session.rec && session.rec.state !== 'inactive') session.rec.stop();
         } catch (e) {}
       }
     }
@@ -398,6 +540,10 @@
         clearTimeout(this.viewerRelayFallbackTimer);
         this.viewerRelayFallbackTimer = null;
       }
+      for (const timer of this.p2pPromotionTimers.values()) {
+        clearTimeout(timer);
+      }
+      this.p2pPromotionTimers.clear();
     }
 
     /**
@@ -434,7 +580,7 @@
     }
 
     /**
-     * Give WebRTC P2P 3.5s to establish direct ICE (or trigger immediately on ICE failed)
+     * Give WebRTC P2P 4.5s to establish direct ICE (or trigger immediately on ICE failed)
      */
     ensureViewerStream(sharerInfo, { delayMs = 100 } = {}) {
       if (!this.socket || !sharerInfo || !sharerInfo.socketId) return;
@@ -475,16 +621,16 @@
         if (!pc || pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
           this.requestOfferFromSharer(sharerId, { force: true });
         }
-      }, 1500);
+      }, 1800);
 
-      // Wait 3.5s so real WebRTC P2P gets full chance to connect before activating MSE/JPEG relay
+      // Wait 4.5s so real WAN WebRTC P2P gets full chance to connect before activating MSE/JPEG relay
       this.viewerRelayFallbackTimer = setTimeout(() => {
         this.viewerRelayFallbackTimer = null;
         if (this.currentSharerSocketId !== sharerId || this.isBroadcasting) return;
         if (!this.hasRenderedRemoteVideo) {
           this.activateRelayFallback(sharerId);
         }
-      }, 3500);
+      }, 4500);
     }
 
     requestOfferFromSharer(sharerSocketId, { force = false } = {}) {
@@ -921,7 +1067,8 @@
     }
 
     /**
-     * Deprioritize CPU-heavy software AV1 while keeping hardware H264 & VP8 at top
+     * Prefer Chrome/Edge's battle-tested VP8 screen-share codec first (and H264 next),
+     * while deprioritizing heavy software AV1 so mixed viewer PCs never choke decoding.
      */
     preferLowLatencyVideoCodec(pc) {
       try {
@@ -929,16 +1076,20 @@
         const caps = RTCRtpSender.getCapabilities('video');
         if (!caps || !Array.isArray(caps.codecs)) return;
 
-        const preferred = [];
+        const vp8 = [];
+        const h264 = [];
         const rest = [];
         for (const codec of caps.codecs) {
           const mime = (codec.mimeType || '').toLowerCase();
-          if (mime === 'video/h264' || mime === 'video/vp8') {
-            preferred.push(codec);
+          if (mime === 'video/vp8') {
+            vp8.push(codec);
+          } else if (mime === 'video/h264') {
+            h264.push(codec);
           } else {
             rest.push(codec);
           }
         }
+        const preferred = [...vp8, ...h264];
         if (preferred.length === 0) return;
 
         for (const transceiver of pc.getTransceivers()) {
@@ -974,6 +1125,8 @@
       this.pendingOffers.add(targetSocketId);
       try {
         const pc = this.createPeerConnection(targetSocketId);
+        const peerCount = Math.max(1, this.peerConnections.size);
+        const targetBitrate = Math.max(850000, Math.floor(2000000 / peerCount));
 
         this.localStream.getTracks().forEach((track) => {
           const sender = pc.addTrack(track, this.localStream);
@@ -984,7 +1137,7 @@
               if (!params.encodings || params.encodings.length === 0) {
                 params.encodings = [{}];
               }
-              params.encodings[0].maxBitrate = 2800000;
+              params.encodings[0].maxBitrate = targetBitrate;
               params.encodings[0].maxFramerate = 30;
               sender.setParameters(params).catch(() => {});
             } catch (e) {}
@@ -1046,11 +1199,9 @@
 
         if (event.receiver) {
           try {
+            // Keep a modest 50ms jitter buffer so real-world WAN packet variance doesn't stutter frames
             if ('playoutDelayHint' in event.receiver) {
-              event.receiver.playoutDelayHint = 0;
-            }
-            if ('jitterBufferTarget' in event.receiver) {
-              event.receiver.jitterBufferTarget = 0;
+              event.receiver.playoutDelayHint = 0.05;
             }
           } catch (e) {}
         }
@@ -1102,6 +1253,10 @@
           if (!this.isBroadcasting && this.currentSharerSocketId === targetSocketId && !this.hasRenderedRemoteVideo) {
             this.activateRelayFallback(targetSocketId);
           }
+        } else if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+          if (!this.isBroadcasting && this.currentSharerSocketId === targetSocketId && this.isRelayActive && !this.hasRenderedRemoteVideo) {
+            this.verifyP2PAndPromote(targetSocketId, pc);
+          }
         }
       };
 
@@ -1113,12 +1268,59 @@
           if (!this.isBroadcasting && this.currentSharerSocketId === targetSocketId && !this.hasRenderedRemoteVideo) {
             this.activateRelayFallback(targetSocketId);
           }
+        } else if (pc.connectionState === 'connected') {
+          if (!this.isBroadcasting && this.currentSharerSocketId === targetSocketId && this.isRelayActive && !this.hasRenderedRemoteVideo) {
+            this.verifyP2PAndPromote(targetSocketId, pc);
+          }
         } else if (pc.connectionState === 'closed') {
           this.peerConnections.delete(targetSocketId);
         }
       };
 
       return pc;
+    }
+
+    verifyP2PAndPromote(sharerSocketId, pc) {
+      if (this.isBroadcasting || this.hasRenderedRemoteVideo || !this.isRelayActive) return;
+      if (this.p2pPromotionTimers.has(sharerSocketId)) return;
+      if (typeof pc.getStats !== 'function') return;
+
+      let checks = 0;
+      const poll = async () => {
+        this.p2pPromotionTimers.delete(sharerSocketId);
+        if (this.isBroadcasting || this.hasRenderedRemoteVideo || !this.isRelayActive) return;
+        if (this.peerConnections.get(sharerSocketId) !== pc || this.currentSharerSocketId !== sharerSocketId) return;
+
+        try {
+          const stats = await pc.getStats();
+          let hasFrames = false;
+          stats.forEach((report) => {
+            if (report.type === 'inbound-rtp' && (report.kind === 'video' || report.mediaType === 'video')) {
+              if ((report.framesDecoded && report.framesDecoded > 0) || (report.bytesReceived && report.bytesReceived > 4096)) {
+                hasFrames = true;
+              }
+            }
+          });
+
+          if (hasFrames && this.remoteStream && this.remoteStream.getVideoTracks().length > 0 && this.onStreamActive) {
+            console.log(`[WebRTC] Late P2P stream active from ${sharerSocketId}; upgrading from relay to direct P2P HD!`);
+            this.onStreamActive(
+              this.remoteStream,
+              { userName: this.currentSharerName || 'Presenter' },
+              false,
+              { trackKind: 'video', forceRebind: true }
+            );
+            return;
+          }
+        } catch (e) {}
+
+        checks++;
+        if (checks < 8) {
+          this.p2pPromotionTimers.set(sharerSocketId, setTimeout(poll, 450));
+        }
+      };
+
+      this.p2pPromotionTimers.set(sharerSocketId, setTimeout(poll, 250));
     }
 
     async handleIncomingSignal(fromSocketId, signalData) {
@@ -1215,6 +1417,10 @@
     }
 
     cleanupPeer(socketId) {
+      if (this.p2pPromotionTimers.has(socketId)) {
+        clearTimeout(this.p2pPromotionTimers.get(socketId));
+        this.p2pPromotionTimers.delete(socketId);
+      }
       if (this.peerConnections.has(socketId)) {
         try {
           this.peerConnections.get(socketId).close();

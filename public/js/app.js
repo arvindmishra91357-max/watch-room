@@ -547,6 +547,9 @@
   let mseRelayState = null;
 
   function resetMsePlayer() {
+    if (mainScreenVideo && mainScreenVideo.playbackRate !== 1) {
+      try { mainScreenVideo.playbackRate = 1.0; } catch (e) {}
+    }
     if (!mseRelayState) return;
     mseRelayState.disposed = true;
     mseRelayState.queue = [];
@@ -643,7 +646,7 @@
           return;
         }
 
-        let streamChanged = mainScreenVideo.srcObject !== stream;
+        let streamChanged = meta.forceRebind || mainScreenVideo.srcObject !== stream;
         if (!isLocal && meta.trackKind === 'video' && !streamChanged && mainScreenVideo.videoWidth === 0) {
           // Force media element to re-bind if audio arrived before video
           mainScreenVideo.srcObject = null;
@@ -701,11 +704,48 @@
         presenterOverlay.classList.remove('hidden');
         presenterOverlayText.textContent = `Switching to relay stream for ${activeSharerLabel}...`;
       },
-      onMseRelayChunk: ({ fromSocketId, mimeType, chunk, sharerName }) => {
+      onMseRelayChunk: ({ fromSocketId, mimeType, gen, seq, sentAt, chunk, sharerName }) => {
         if (isSharingLocalScreen || !chunk) return;
         activeSharerLabel = sharerName || activeSharerLabel || 'Presenter';
+        const chunkGen = Number.isFinite(gen) ? gen : 0;
 
-        if (!mseRelayState || mseRelayState.mimeType !== mimeType || mseRelayState.sharerId !== fromSocketId) {
+        if (mseRelayState && mseRelayState.sharerId === fromSocketId && chunkGen < mseRelayState.gen) {
+          return;
+        }
+
+        const getBufferedLagMs = () => {
+          try {
+            if (mainScreenVideo.buffered && mainScreenVideo.buffered.length > 0) {
+              const end = mainScreenVideo.buffered.end(mainScreenVideo.buffered.length - 1);
+              return Math.round(Math.max(0, end - (mainScreenVideo.currentTime || 0)) * 1000);
+            }
+          } catch (e) {}
+          return 0;
+        };
+
+        const sendMseAck = (force = false, needResync = false) => {
+          if (!mseRelayState || mseRelayState.disposed) return;
+          const now = Date.now();
+          if (!force && !needResync && now - mseRelayState.lastAckAt < 300) return;
+          if (needResync && mseRelayState.resyncSent) return;
+          mseRelayState.lastAckAt = now;
+          if (needResync) mseRelayState.resyncSent = true;
+          sock.emit('screen:relay-mse-ack', {
+            sharerSocketId: fromSocketId,
+            gen: chunkGen,
+            seq,
+            echoedSentAt: sentAt,
+            bufferedLagMs: getBufferedLagMs(),
+            needResync
+          });
+        };
+
+        if (
+          !mseRelayState ||
+          mseRelayState.mimeType !== mimeType ||
+          mseRelayState.sharerId !== fromSocketId ||
+          mseRelayState.gen !== chunkGen
+        ) {
           resetMsePlayer();
 
           const ms = new MediaSource();
@@ -714,24 +754,40 @@
             disposed: false,
             sharerId: fromSocketId,
             mimeType,
+            gen: chunkGen,
             mediaSource: ms,
             sourceBuffer: null,
             objectUrl: url,
             queue: [],
-            appending: false
+            appending: false,
+            lastAckAt: 0,
+            resyncSent: false
           };
           mseRelayState = state;
 
           const pumpQueue = () => {
             if (state.disposed || state.appending || !state.sourceBuffer || state.sourceBuffer.updating) return;
             if (state.queue.length === 0) return;
+            const nextBuf = state.queue[0];
             state.appending = true;
             try {
-              const nextBuf = state.queue.shift();
               state.sourceBuffer.appendBuffer(nextBuf);
+              state.queue.shift();
             } catch (err) {
               state.appending = false;
+              if (err && err.name === 'QuotaExceededError' && mainScreenVideo.buffered && mainScreenVideo.buffered.length > 0) {
+                try {
+                  const start = mainScreenVideo.buffered.start(0);
+                  const trimEnd = Math.max(start, (mainScreenVideo.currentTime || 0) - 1.5);
+                  if (trimEnd > start && !state.sourceBuffer.updating) {
+                    state.sourceBuffer.remove(start, trimEnd);
+                    return;
+                  }
+                } catch (e) {}
+              }
+              state.queue.shift();
               console.warn('[MSE] appendBuffer warning:', err);
+              pumpQueue();
             }
           };
           state.pump = pumpQueue;
@@ -747,16 +803,27 @@
                 state.appending = false;
                 if (state.disposed) return;
 
-                // Keep live edge tight (< 0.35s latency) and trim old buffer
+                // Smooth playbackRate live catch-up (avoid hard seeks that cause MSE keyframe stalls)
                 try {
                   if (mainScreenVideo.buffered && mainScreenVideo.buffered.length > 0) {
                     const end = mainScreenVideo.buffered.end(mainScreenVideo.buffered.length - 1);
                     const start = mainScreenVideo.buffered.start(0);
-                    if (end - mainScreenVideo.currentTime > 0.45) {
-                      mainScreenVideo.currentTime = Math.max(0, end - 0.1);
+                    const lag = end - (mainScreenVideo.currentTime || 0);
+
+                    if (lag > 3.2) {
+                      mainScreenVideo.playbackRate = 1.0;
+                      mainScreenVideo.currentTime = Math.max(0, end - 0.25);
+                      sendMseAck(true, true);
+                    } else if (lag > 1.2) {
+                      if (mainScreenVideo.playbackRate !== 1.25) mainScreenVideo.playbackRate = 1.25;
+                    } else if (lag > 0.45) {
+                      if (mainScreenVideo.playbackRate !== 1.12) mainScreenVideo.playbackRate = 1.12;
+                    } else if (lag <= 0.25 && mainScreenVideo.playbackRate !== 1.0) {
+                      mainScreenVideo.playbackRate = 1.0;
                     }
-                    if (mainScreenVideo.currentTime - start > 12 && !sb.updating) {
-                      sb.remove(start, mainScreenVideo.currentTime - 8);
+
+                    if ((mainScreenVideo.currentTime || 0) - start > 9 && !sb.updating) {
+                      sb.remove(start, mainScreenVideo.currentTime - 4);
                       return;
                     }
                   }
@@ -774,6 +841,7 @@
 
           mainScreenVideo.srcObject = null;
           mainScreenVideo.src = url;
+          mainScreenVideo.playbackRate = 1.0;
           if (relayScreenCanvas) relayScreenCanvas.classList.add('hidden');
           mainScreenVideo.classList.remove('hidden');
           noStreamPlaceholder.classList.add('hidden');
@@ -786,9 +854,14 @@
         }
 
         if (mseRelayState && !mseRelayState.disposed) {
+          if (mseRelayState.queue.length >= 45) {
+            sendMseAck(true, true);
+            return;
+          }
           const buf = chunk instanceof ArrayBuffer ? new Uint8Array(chunk) : chunk;
           mseRelayState.queue.push(buf);
           if (mseRelayState.pump) mseRelayState.pump();
+          sendMseAck(seq === 0 || seq % 4 === 0, false);
         }
       },
       onRelayFrame: (payload) => {

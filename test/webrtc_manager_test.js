@@ -27,6 +27,9 @@ class MockMediaStream {
   getVideoTracks() {
     return this._tracks.filter((t) => t.kind === 'video');
   }
+  getAudioTracks() {
+    return this._tracks.filter((t) => t.kind === 'audio');
+  }
   addTrack(t) {
     this._tracks.push(t);
   }
@@ -97,6 +100,36 @@ class MockSocket extends EventEmitter {
   }
 }
 
+class MockMediaRecorder {
+  constructor(stream, options = {}) {
+    this.stream = stream;
+    this.options = options;
+    this.state = 'inactive';
+    this.ondataavailable = null;
+    this.onerror = null;
+    MockMediaRecorder.instances.push(this);
+  }
+  start() {
+    this.state = 'recording';
+    this._timer = setTimeout(() => {
+      if (this.state === 'recording' && this.ondataavailable) {
+        this.ondataavailable({
+          data: {
+            size: 16,
+            arrayBuffer: async () => new Uint8Array([1, 2, 3, 4]).buffer
+          }
+        });
+      }
+    }, 10);
+  }
+  stop() {
+    this.state = 'inactive';
+    if (this._timer) clearTimeout(this._timer);
+  }
+}
+MockMediaRecorder.instances = [];
+MockMediaRecorder.isTypeSupported = (m) => m === 'video/webm;codecs=vp8,opus' || m === 'video/webm;codecs=vp8' || m === 'video/webm';
+
 function loadScreenShareManager() {
   const code = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'webrtc.js'), 'utf8');
   const mockStream = new MockMediaStream([
@@ -118,6 +151,7 @@ function loadScreenShareManager() {
       }
     },
     MediaStream: MockMediaStream,
+    MediaRecorder: MockMediaRecorder,
     RTCPeerConnection: MockRTCPeerConnection,
     RTCSessionDescription: function (d) { return d; },
     RTCIceCandidate: function (c) { return c; }
@@ -218,17 +252,58 @@ async function runTests() {
   // Simulate remote tracks arriving (audio first, then video)
   const remoteVid = new MockMediaStreamTrack('video', 'remote-vid');
   const remoteAud = new MockMediaStreamTrack('audio', 'remote-aud');
+  const fakeReceiver = { playoutDelayHint: null };
   viewerStream = null;
-  viewerPc.ontrack({ track: remoteAud });
+  viewerPc.ontrack({ track: remoteAud, receiver: fakeReceiver });
   assert.strictEqual(viewerStream, null, 'Audio-only track should wait for video track before activating video UI');
-  viewerPc.ontrack({ track: remoteVid });
+  viewerPc.ontrack({ track: remoteVid, receiver: fakeReceiver });
   assert(viewerStream, 'Viewer onStreamActive should be called once video track arrives');
+  assert.strictEqual(fakeReceiver.playoutDelayHint, 0.05, 'playoutDelayHint should use 50ms jitter smoothing instead of 0');
   assert.strictEqual(viewerStream.getTracks().length, 2, 'Viewer stream should contain both video and audio tracks');
   assert.strictEqual(viewerSharerName, 'Arvind', 'Sharer name should be preserved from ensureViewerStream');
 
   viewerMgr.reset();
   hostMgr.reset();
   console.log('✓ Test 3 passed: Viewer signaling, pre-offer candidate draining, and track handling work cleanly.');
+
+  // Test 4: MSE relay backpressure & resync steps down bitrate and bumps generation
+  MockMediaRecorder.instances = [];
+  const relayMgr = loadScreenShareManager();
+  const relaySock = new MockSocket('host-sock');
+  relayMgr.init(relaySock, {
+    onStreamActive: () => {},
+    onStreamInactive: () => {},
+    onError: () => {}
+  });
+  await relayMgr.startScreenShare([]);
+  relaySock.trigger('screen:relay-requested', {
+    viewerSocketId: 'slow-viewer',
+    viewerName: 'SlowViewer',
+    supportsMse: true
+  });
+  await new Promise((r) => setTimeout(r, 35));
+
+  const gen1Emits = relaySock.emitted.filter((e) => e.event === 'screen:relay-mse-chunk');
+  assert(gen1Emits.length >= 1, 'Expected initial MSE chunk emission');
+  assert.strictEqual(gen1Emits[0].args[0].gen, 1, 'First MSE session should use gen=1');
+  assert.strictEqual(MockMediaRecorder.instances[0].options.videoBitsPerSecond, 900000, 'Initial MSE bitrate should be 900kbps');
+
+  // Viewer reports high lag / needResync -> host restarts at gen=2 with reduced bitrate
+  relaySock.trigger('screen:relay-mse-ack', {
+    viewerSocketId: 'slow-viewer',
+    gen: 1,
+    seq: 0,
+    echoedSentAt: Date.now() - 3000,
+    bufferedLagMs: 3600,
+    needResync: true
+  });
+  await new Promise((r) => setTimeout(r, 250));
+
+  const gen2Emits = relaySock.emitted.filter((e) => e.event === 'screen:relay-mse-chunk' && e.args[0].gen === 2);
+  assert(gen2Emits.length >= 1, 'Resync ACK should bump MSE stream generation to gen=2');
+  assert(MockMediaRecorder.instances[1].options.videoBitsPerSecond < 900000, 'Resync should step down MSE bitrate');
+  relayMgr.reset();
+  console.log('✓ Test 4 passed: MSE relay backpressure ACK triggers bitrate step-down and live generation resync.');
   console.log('\n🎉 ALL SCREEN SHARE MANAGER TESTS PASSED! 🎉\n');
 }
 
