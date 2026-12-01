@@ -1,8 +1,10 @@
 /**
- * WebRTC Module: Low-Latency Screen Sharing, Mobile Broadcast & Adaptive Relay
- * Handles screen capture, mobile camera fallback, per-peer serialized signaling,
- * sender bitrate/framerate tuning, STUN/TURN ICE config, and RTT-adaptive Socket.IO
- * relay fallback when P2P ICE is blocked by symmetric NAT/firewalls.
+ * WebRTC Module: Ultra-Low-Latency Screen Sharing, Instant Movie Stream & Pipelined Relay
+ * Features:
+ * - Fast 2-STUN ICE gathering + optional TURN from /api/ice-config
+ * - Parallel offer dispatch to all room viewers simultaneously
+ * - Low-latency VP8/H264 codec preference & playoutDelayHint = 0 on receivers
+ * - 2s fast fallback to pipelined libjpeg-turbo adaptive relay (window = 2) when NAT blocks P2P
  */
 
 (function (window) {
@@ -11,14 +13,9 @@
   const DEFAULT_RTC_CONFIG = {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-      { urls: 'stun:stun3.l.google.com:19302' },
-      { urls: 'stun:stun4.l.google.com:19302' },
-      { urls: 'stun:stun.cloudflare.com:3478' },
-      { urls: 'stun:global.stun.twilio.com:3478' }
+      { urls: 'stun:stun.cloudflare.com:3478' }
     ],
-    iceCandidatePoolSize: 10
+    iceCandidatePoolSize: 4
   };
 
   class ScreenShareManager {
@@ -30,7 +27,7 @@
       this.localStream = null;
       this.remoteStream = null;
       this.isBroadcasting = false;
-      this.broadcastMode = null; // 'screen' | 'camera' | null
+      this.broadcastMode = null; // 'screen' | 'camera' | 'media' | null
       this.currentFacingMode = 'environment';
       this.currentSharerSocketId = null;
       this.currentSharerName = null;
@@ -46,8 +43,8 @@
       this.viewerRetryTimer = null;
       this.viewerRelayFallbackTimer = null;
 
-      // Presenter RTT-adaptive relay state (active only for viewers whose P2P ICE fails/stalls)
-      this.relayViewers = new Map(); // viewerSocketId -> { inFlightUntil, lastSentAt, rttMs }
+      // Presenter pipelined RTT-adaptive relay state
+      this.relayViewers = new Map(); // viewerSocketId -> { inFlightTimestamps: number[], rttMs: number }
       this.relayLoopTimer = null;
       this.relayCapturing = false;
       this.relayVideoEl = null;
@@ -59,14 +56,17 @@
       this.onStreamInactive = null; // callback()
       this.onRelayFrame = null; // callback({ width, height, mimeType, frame, sharerName })
       this.onRelayStatus = null; // callback(sharerName)
+      this.onConnectionModeChange = null; // callback('p2p' | 'relay' | 'connecting')
+      this.onBeforeStopMediaStream = null;
       this.onError = null; // callback(errorMsg)
     }
 
-    init(socket, { onStreamActive, onStreamInactive, onRelayFrame, onRelayStatus, onError }) {
+    init(socket, { onStreamActive, onStreamInactive, onRelayFrame, onRelayStatus, onConnectionModeChange, onError }) {
       this.onStreamActive = onStreamActive;
       this.onStreamInactive = onStreamInactive;
       this.onRelayFrame = onRelayFrame;
       this.onRelayStatus = onRelayStatus;
+      this.onConnectionModeChange = onConnectionModeChange;
       this.onError = onError;
 
       this.loadIceConfig();
@@ -100,7 +100,6 @@
 
     /**
      * Check browser screen sharing and camera broadcast capabilities.
-     * Does not artificially block mobile if the mobile browser exposes getDisplayMedia.
      */
     canShareScreen() {
       const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
@@ -131,7 +130,7 @@
 
         if (sharerInfo.socketId !== this.socket.id) {
           console.log(`[WebRTC] ${sharerInfo.userName} started sharing. Preparing viewer stream...`);
-          this.ensureViewerStream(sharerInfo, { delayMs: 250 });
+          this.ensureViewerStream(sharerInfo, { delayMs: 120 });
         }
       };
 
@@ -184,8 +183,8 @@
 
       const onRelayRequested = ({ viewerSocketId, viewerName }) => {
         if (!this.isBroadcasting || !this.localStream || !viewerSocketId || viewerSocketId === this.socket.id) return;
-        console.log(`[Relay] Enabling adaptive stream relay for viewer ${viewerName || viewerSocketId}`);
-        this.relayViewers.set(viewerSocketId, { inFlightUntil: 0, lastSentAt: 0, rttMs: 120 });
+        console.log(`[Relay] Enabling pipelined JPEG relay for viewer ${viewerName || viewerSocketId}`);
+        this.relayViewers.set(viewerSocketId, { inFlightTimestamps: [], rttMs: 90 });
         this.startRelayLoop();
         this.scheduleNextRelayTick(0);
       };
@@ -202,11 +201,11 @@
         const entry = this.relayViewers.get(viewerSocketId);
         if (entry) {
           const now = Date.now();
-          if (entry.lastSentAt > 0) {
-            const sample = Math.max(10, Math.min(2000, now - entry.lastSentAt));
+          const sentAt = entry.inFlightTimestamps.shift();
+          if (sentAt) {
+            const sample = Math.max(8, Math.min(1500, now - sentAt));
             entry.rttMs = Math.round(entry.rttMs * 0.65 + sample * 0.35);
           }
-          entry.inFlightUntil = 0;
           this.scheduleNextRelayTick(0);
         }
       };
@@ -216,6 +215,9 @@
         if (payload.fromSocketId !== this.currentSharerSocketId) return;
         if (this.hasRenderedRemoteVideo) return;
 
+        if (!this.isRelayActive && this.onConnectionModeChange) {
+          this.onConnectionModeChange('relay');
+        }
         this.isRelayActive = true;
         if (this.onRelayFrame) {
           this.onRelayFrame({
@@ -268,6 +270,9 @@
       if (this.isBroadcasting) return;
       this.hasRenderedRemoteVideo = true;
       this.clearViewerTimers();
+      if (this.onConnectionModeChange) {
+        this.onConnectionModeChange('p2p');
+      }
 
       if (this.isRelayActive && this.socket && this.currentSharerSocketId) {
         this.isRelayActive = false;
@@ -279,8 +284,11 @@
       if (!this.socket || !sharerId || this.isBroadcasting) return;
       if (this.hasRenderedRemoteVideo || this.isRelayActive) return;
 
-      console.warn(`[WebRTC] P2P video not received from ${sharerId}. Switching to low-latency relay fallback...`);
+      console.warn(`[WebRTC] P2P video not received from ${sharerId}. Switching to pipelined relay fallback...`);
       this.isRelayActive = true;
+      if (this.onConnectionModeChange) {
+        this.onConnectionModeChange('relay');
+      }
       if (this.onRelayStatus) {
         this.onRelayStatus(this.currentSharerName || 'Presenter');
       }
@@ -288,9 +296,9 @@
     }
 
     /**
-     * Ensures viewer receives video quickly and falls back to relay within 3s if P2P ICE stalls
+     * Ensures viewer receives video instantaneously via P2P or falls back in 2s if P2P ICE is blocked
      */
-    ensureViewerStream(sharerInfo, { delayMs = 200 } = {}) {
+    ensureViewerStream(sharerInfo, { delayMs = 120 } = {}) {
       if (!this.socket || !sharerInfo || !sharerInfo.socketId) return;
       if (sharerInfo.socketId === this.socket.id) return;
 
@@ -299,6 +307,9 @@
       this.hasRenderedRemoteVideo = false;
       this.isRelayActive = false;
       this.clearViewerTimers();
+      if (this.onConnectionModeChange) {
+        this.onConnectionModeChange('connecting');
+      }
 
       const sharerId = sharerInfo.socketId;
 
@@ -326,16 +337,16 @@
         if (!pc || pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
           this.requestOfferFromSharer(sharerId, { force: true });
         }
-      }, 1500);
+      }, 1000);
 
-      // Faster 3s relay fallback so viewers don't wait 6s staring at a loading screen
+      // Fast 2s fallback so viewers start seeing screen almost immediately even behind symmetric NAT
       this.viewerRelayFallbackTimer = setTimeout(() => {
         this.viewerRelayFallbackTimer = null;
         if (this.currentSharerSocketId !== sharerId || this.isBroadcasting) return;
         if (!this.hasRenderedRemoteVideo) {
           this.activateRelayFallback(sharerId);
         }
-      }, 3000);
+      }, 2000);
     }
 
     requestOfferFromSharer(sharerSocketId, { force = false } = {}) {
@@ -347,10 +358,6 @@
       this.socket.emit('screen:request-offer', { sharerSocketId: targetId, force });
     }
 
-    /**
-     * Capture screen media immediately (without awaiting network calls before getDisplayMedia)
-     * and broadcast to all room members.
-     */
     async startScreenShare(participantsOrGetter = []) {
       const check = this.canShareScreen();
       if (!check.supported) {
@@ -403,9 +410,6 @@
       }
     }
 
-    /**
-     * Mobile-friendly live camera + mic broadcast (supports front/rear camera switching)
-     */
     async startCameraShare(participantsOrGetter = [], facingMode = 'environment') {
       if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
         throw new Error('Camera streaming is not supported in this browser.');
@@ -447,9 +451,6 @@
       }
     }
 
-    /**
-     * Switch front/back camera while broadcasting in camera mode
-     */
     async switchCamera() {
       if (!this.isBroadcasting || this.broadcastMode !== 'camera' || !this.localStream) return;
       const nextFacing = this.currentFacingMode === 'environment' ? 'user' : 'environment';
@@ -469,7 +470,6 @@
       this.currentFacingMode = nextFacing;
       const oldVideoTrack = this.localStream.getVideoTracks()[0];
 
-      // Replace track on every active peer connection seamlessly
       for (const pc of this.peerConnections.values()) {
         const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
         if (sender && typeof sender.replaceTrack === 'function') {
@@ -493,7 +493,7 @@
     }
 
     /**
-     * Stream a local <video> element directly to all room peers without uploading the file
+     * Stream a local <video> element directly to all room peers at smooth 25 FPS cap
      */
     async startMediaElementStream(videoEl, participantsOrGetter = []) {
       if (!videoEl) throw new Error('Video element missing');
@@ -502,8 +502,8 @@
         throw new Error('Instant video stream capture is not supported in this browser. Use Fast Upload instead.');
       }
 
-      const stream = captureFn.call(videoEl);
-      // Wait briefly if tracks populate on the next frame after play()
+      // Cap capture to 25 FPS to prevent encoder bufferbloat and frame lag on high-FPS movies
+      const stream = captureFn.call(videoEl, 25);
       if (stream && stream.getVideoTracks().length === 0) {
         await new Promise((resolve) => {
           let checks = 0;
@@ -512,7 +512,7 @@
               resolve();
             } else {
               checks++;
-              setTimeout(poll, 50);
+              setTimeout(poll, 40);
             }
           };
           poll();
@@ -564,18 +564,13 @@
         ? participantsOrGetter()
         : participantsOrGetter;
 
+      // Dispatch offers to all participants IN PARALLEL for instant multi-viewer start
       if (Array.isArray(latestParticipants)) {
-        for (const p of latestParticipants) {
-          if (p && p.socketId && p.socketId !== this.socket.id) {
-            await this.createOfferForPeer(p.socketId);
-          }
-        }
+        const targets = latestParticipants.filter((p) => p && p.socketId && p.socketId !== this.socket.id);
+        await Promise.all(targets.map((p) => this.createOfferForPeer(p.socketId)));
       }
     }
 
-    /**
-     * Stop screen/camera sharing, close peers, and notify room
-     */
     stopScreenShare() {
       if (!this.isBroadcasting && !this.localStream) return;
 
@@ -609,9 +604,6 @@
       }
     }
 
-    /**
-     * Full reset when leaving a room
-     */
     reset() {
       if (this.isBroadcasting || this.localStream) {
         this.stopScreenShare();
@@ -630,7 +622,8 @@
     }
 
     /**
-     * Presenter-side RTT-adaptive canvas frame relay loop (ack-driven, zero buffer queue)
+     * Presenter-side pipelined RTT-adaptive JPEG relay loop (window = 2 in-flight frames)
+     * Uses SIMD libjpeg-turbo (~5ms encode) instead of slow software WebP (~40ms encode).
      */
     startRelayLoop() {
       if (this.relayVideoEl || !this.localStream || typeof document === 'undefined') return;
@@ -650,7 +643,7 @@
       videoEl.onloadeddata = () => this.scheduleNextRelayTick(0);
     }
 
-    scheduleNextRelayTick(delayMs = 55) {
+    scheduleNextRelayTick(delayMs = 40) {
       if (!this.isBroadcasting || !this.localStream || this.relayViewers.size === 0) {
         this.stopRelayLoop();
         return;
@@ -674,37 +667,41 @@
       if (!videoEl || !canvasEl) return;
 
       if (this.relayCapturing || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) {
-        this.scheduleNextRelayTick(60);
+        this.scheduleNextRelayTick(45);
         return;
       }
 
       const now = Date.now();
       const readyViewers = [];
       let avgRtt = 0;
+      const maxInFlight = 2; // Pipelined window of 2 frames doubles throughput on WAN links
+
       for (const [viewerId, meta] of this.relayViewers.entries()) {
-        if (now >= meta.inFlightUntil) {
+        // Expire stale in-flight entries older than 600ms
+        meta.inFlightTimestamps = meta.inFlightTimestamps.filter((ts) => now - ts < 600);
+        if (meta.inFlightTimestamps.length < maxInFlight) {
           readyViewers.push(viewerId);
         }
-        avgRtt += meta.rttMs || 120;
+        avgRtt += meta.rttMs || 90;
       }
       avgRtt = avgRtt / Math.max(1, this.relayViewers.size);
 
-      // Adaptive FPS & resolution based on live measured RTT
-      let maxW = 960;
-      let quality = 0.56;
-      let minGapMs = 60;
-      if (avgRtt < 110) {
-        maxW = 1152;
-        quality = 0.62;
-        minGapMs = 50; // ~18-20 FPS on fast connections
-      } else if (avgRtt > 250) {
-        maxW = 680;
-        quality = 0.44;
-        minGapMs = 110; // ~9 FPS on high-latency links to avoid lag spikes
+      // Adaptive resolution, JPEG quality, and pacing based on live RTT
+      let maxW = 854;
+      let quality = 0.58;
+      let minGapMs = 45; // ~22 FPS target
+      if (avgRtt < 100) {
+        maxW = 960;
+        quality = 0.65;
+        minGapMs = 38; // ~26 FPS on fast connections
+      } else if (avgRtt > 220) {
+        maxW = 640;
+        quality = 0.48;
+        minGapMs = 80; // ~12 FPS on slower networks
       }
 
       if (readyViewers.length === 0) {
-        this.scheduleNextRelayTick(80);
+        this.scheduleNextRelayTick(45);
         return;
       }
 
@@ -723,7 +720,7 @@
         canvasEl.height = targetH;
       }
 
-      const ctx = canvasEl.getContext('2d');
+      const ctx = canvasEl.getContext('2d', { alpha: false, desynchronized: true }) || canvasEl.getContext('2d');
       ctx.drawImage(videoEl, 0, 0, targetW, targetH);
       this.relayCapturing = true;
       this.lastRelayEncodeAt = now;
@@ -738,13 +735,12 @@
           for (const viewerId of readyViewers) {
             const entry = this.relayViewers.get(viewerId);
             if (entry) {
-              entry.lastSentAt = sendTime;
-              entry.inFlightUntil = sendTime + 450;
+              entry.inFlightTimestamps.push(sendTime);
               this.socket.emit('screen:relay-frame', {
                 targetSocketId: viewerId,
                 width: targetW,
                 height: targetH,
-                mimeType: blob.type || 'image/webp',
+                mimeType: blob.type || 'image/jpeg',
                 frame: buffer
               });
             }
@@ -752,18 +748,13 @@
         }).catch(() => {}).finally(() => {
           this.relayCapturing = false;
           if (this.relayViewers.size > 0 && this.isBroadcasting) {
-            this.scheduleNextRelayTick(minGapMs);
+            const elapsed = Date.now() - this.lastRelayEncodeAt;
+            this.scheduleNextRelayTick(Math.max(10, minGapMs - elapsed));
           }
         });
       };
 
-      canvasEl.toBlob((blob) => {
-        if (blob) {
-          sendBlob(blob);
-        } else {
-          canvasEl.toBlob(sendBlob, 'image/jpeg', quality);
-        }
-      }, 'image/webp', quality);
+      canvasEl.toBlob(sendBlob, 'image/jpeg', quality);
     }
 
     stopRelayLoop() {
@@ -782,8 +773,36 @@
     }
 
     /**
-     * Create WebRTC connection and send offer to viewer peer
+     * Prefer hardware-friendly low-latency codecs (VP8 / H264) over slow software AV1/VP9
      */
+    preferLowLatencyVideoCodec(pc) {
+      try {
+        if (typeof RTCRtpSender === 'undefined' || typeof RTCRtpSender.getCapabilities !== 'function') return;
+        const caps = RTCRtpSender.getCapabilities('video');
+        if (!caps || !Array.isArray(caps.codecs)) return;
+
+        const preferred = [];
+        const rest = [];
+        for (const codec of caps.codecs) {
+          const mime = (codec.mimeType || '').toLowerCase();
+          if (mime === 'video/vp8' || mime === 'video/h264') {
+            preferred.push(codec);
+          } else {
+            rest.push(codec);
+          }
+        }
+        if (preferred.length === 0) return;
+
+        for (const transceiver of pc.getTransceivers()) {
+          if (transceiver.sender && transceiver.sender.track && transceiver.sender.track.kind === 'video') {
+            if (typeof transceiver.setCodecPreferences === 'function') {
+              transceiver.setCodecPreferences([...preferred, ...rest]);
+            }
+          }
+        }
+      } catch (e) {}
+    }
+
     async createOfferForPeer(targetSocketId, { force = false } = {}) {
       if (!this.isBroadcasting || !this.localStream || !targetSocketId) return;
 
@@ -817,12 +836,18 @@
               if (!params.encodings || params.encodings.length === 0) {
                 params.encodings = [{}];
               }
-              params.encodings[0].maxBitrate = 2500000;
+              params.encodings[0].maxBitrate = 2200000;
               params.encodings[0].maxFramerate = 30;
+              if (this.broadcastMode === 'media') {
+                // Keep movie streams crisp without overwhelming low-upload connections
+                params.encodings[0].maxBitrate = 1800000;
+              }
               sender.setParameters(params).catch(() => {});
             } catch (e) {}
           }
         });
+
+        this.preferLowLatencyVideoCodec(pc);
 
         const offer = await pc.createOffer();
         if (this.peerConnections.get(targetSocketId) !== pc) return;
@@ -845,9 +870,6 @@
       }
     }
 
-    /**
-     * Setup an RTCPeerConnection with ICE candidates forwarding and track handler
-     */
     createPeerConnection(targetSocketId) {
       if (this.peerConnections.has(targetSocketId)) {
         try {
@@ -877,6 +899,18 @@
       pc.ontrack = (event) => {
         if (this.peerConnections.get(targetSocketId) !== pc) return;
         console.log(`[WebRTC] Received remote track (${event.track.kind}) from: ${targetSocketId}`);
+
+        // Minimize WebRTC receiver jitter buffer for instant low-latency playback
+        if (event.receiver) {
+          try {
+            if ('playoutDelayHint' in event.receiver) {
+              event.receiver.playoutDelayHint = 0;
+            }
+            if ('jitterBufferTarget' in event.receiver) {
+              event.receiver.jitterBufferTarget = 0;
+            }
+          } catch (e) {}
+        }
 
         if (!this.remoteStream) {
           this.remoteStream = new MediaStream();

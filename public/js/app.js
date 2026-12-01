@@ -50,6 +50,7 @@
   const stageCopyCodePill = document.getElementById('stageCopyCodePill');
   const presenceCountText = document.getElementById('presenceCountText');
   const sharingLiveBadge = document.getElementById('sharingLiveBadge');
+  const sharingBadgeText = document.getElementById('sharingBadgeText');
   const theaterWrapper = document.getElementById('theaterWrapper');
   const mainScreenVideo = document.getElementById('mainScreenVideo');
   const relayScreenCanvas = document.getElementById('relayScreenCanvas');
@@ -312,7 +313,7 @@
   function connectSocket() {
     if (socket) return socket;
 
-    socket = io();
+    socket = io({ transports: ['websocket', 'polling'] });
     setupWebRTC(socket);
 
     socket.on('connect', () => {
@@ -489,7 +490,21 @@
       }
     };
 
+    if (mainScreenVideo && 'disableRemotePlayback' in mainScreenVideo) {
+      mainScreenVideo.disableRemotePlayback = true;
+    }
+
     ScreenShareManager.init(sock, {
+      onConnectionModeChange: (mode) => {
+        if (!sharingBadgeText) return;
+        if (mode === 'p2p') {
+          sharingBadgeText.textContent = 'LIVE • P2P HD';
+        } else if (mode === 'relay') {
+          sharingBadgeText.textContent = 'LIVE • FAST RELAY';
+        } else {
+          sharingBadgeText.textContent = 'CONNECTING...';
+        }
+      },
       onStreamActive: (stream, sharerInfo, isLocal, meta = {}) => {
         isSharingLocalScreen = isLocal;
         activeSharerLabel = sharerInfo.userName || 'Presenter';
@@ -580,7 +595,7 @@
         const currentVersion = ++relayDrawVersion;
 
         try {
-          const blob = new Blob([frame], { type: mimeType || 'image/webp' });
+          const blob = new Blob([frame], { type: mimeType || 'image/jpeg' });
           let drawable = null;
           let objectUrl = null;
 
@@ -657,6 +672,7 @@
     videoFloatingControls.classList.add('hidden');
     presenterOverlay.classList.add('hidden');
     sharingLiveBadge.classList.add('hidden');
+    if (sharingBadgeText) sharingBadgeText.textContent = 'LIVE STREAM';
     if (!currentActiveMedia) {
       noStreamPlaceholder.classList.remove('hidden');
     }
@@ -1142,6 +1158,7 @@
     videoFloatingControls.classList.add('hidden');
     presenterOverlay.classList.add('hidden');
     sharingLiveBadge.classList.add('hidden');
+    if (sharingBadgeText) sharingBadgeText.textContent = 'LIVE STREAM';
 
     hideSharedMediaStage();
     currentActiveMedia = media;
