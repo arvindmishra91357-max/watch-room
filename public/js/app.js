@@ -12,6 +12,9 @@
   let currentRoomName = null;
   let currentParticipants = [];
   let isSharingLocalScreen = false;
+  let roomMediaList = [];
+  let currentActiveMedia = null;
+  let isApplyingRemoteSync = false;
 
   // DOM Elements - Global & Header
   const lobbyView = document.getElementById('lobbyView');
@@ -47,13 +50,32 @@
   const theaterWrapper = document.getElementById('theaterWrapper');
   const mainScreenVideo = document.getElementById('mainScreenVideo');
   const relayScreenCanvas = document.getElementById('relayScreenCanvas');
+  const sharedMediaContainer = document.getElementById('sharedMediaContainer');
+  const sharedMediaTitle = document.getElementById('sharedMediaTitle');
+  const sharedMediaDownloadBtn = document.getElementById('sharedMediaDownloadBtn');
+  const btnCloseSharedMedia = document.getElementById('btnCloseSharedMedia');
+  const sharedMediaVideo = document.getElementById('sharedMediaVideo');
+  const sharedMediaAudioBox = document.getElementById('sharedMediaAudioBox');
+  const sharedMediaAudioName = document.getElementById('sharedMediaAudioName');
+  const sharedMediaAudio = document.getElementById('sharedMediaAudio');
+  const sharedMediaImage = document.getElementById('sharedMediaImage');
+  const sharedMediaFrame = document.getElementById('sharedMediaFrame');
+  const sharedMediaText = document.getElementById('sharedMediaText');
+  const sharedMediaFileCard = document.getElementById('sharedMediaFileCard');
+  const sharedMediaFileName = document.getElementById('sharedMediaFileName');
+  const sharedMediaFileInfo = document.getElementById('sharedMediaFileInfo');
+  const sharedMediaFileCardDownload = document.getElementById('sharedMediaFileCardDownload');
+  const stageDropOverlay = document.getElementById('stageDropOverlay');
   const presenterOverlay = document.getElementById('presenterOverlay');
   const presenterOverlayText = document.getElementById('presenterOverlayText');
   const noStreamPlaceholder = document.getElementById('noStreamPlaceholder');
   const emptyStateShareBtn = document.getElementById('emptyStateShareBtn');
   const emptyStateShareBtnText = document.getElementById('emptyStateShareBtnText');
+  const emptyStateUploadBtn = document.getElementById('emptyStateUploadBtn');
   const emptyMobileNote = document.getElementById('emptyMobileNote');
+  const roomFileInput = document.getElementById('roomFileInput');
   const videoFloatingControls = document.getElementById('videoFloatingControls');
+  const btnSwitchCamera = document.getElementById('btnSwitchCamera');
   const btnToggleFullscreen = document.getElementById('btnToggleFullscreen');
   const btnToggleTheater = document.getElementById('btnToggleTheater');
   const theaterIconExpand = document.getElementById('theaterIconExpand');
@@ -70,18 +92,29 @@
   const shareIconStart = document.getElementById('shareIconStart');
   const shareIconStop = document.getElementById('shareIconStop');
   const shareBtnLabel = document.getElementById('shareBtnLabel');
+  const btnDockUploadMedia = document.getElementById('btnDockUploadMedia');
   const btnDockCopyLink = document.getElementById('btnDockCopyLink');
   const btnDockLeaveRoom = document.getElementById('btnDockLeaveRoom');
   const btnMobileToggleSidebar = document.getElementById('btnMobileToggleSidebar');
   const mobileUnreadBadge = document.getElementById('mobileUnreadBadge');
 
-  // DOM Elements - Sidebar & Chat
+  // DOM Elements - Sidebar & Chat & Media
   const roomSidebar = document.getElementById('roomSidebar');
   const tabBtnChat = document.getElementById('tabBtnChat');
+  const tabBtnMedia = document.getElementById('tabBtnMedia');
   const tabBtnParticipants = document.getElementById('tabBtnParticipants');
   const chatTab = document.getElementById('chatTab');
+  const mediaTab = document.getElementById('mediaTab');
   const participantsTab = document.getElementById('participantsTab');
   const chatTabUnreadBadge = document.getElementById('chatTabUnreadBadge');
+  const mediaTabCount = document.getElementById('mediaTabCount');
+  const btnTabUploadFile = document.getElementById('btnTabUploadFile');
+  const uploadProgressWrap = document.getElementById('uploadProgressWrap');
+  const uploadProgressName = document.getElementById('uploadProgressName');
+  const uploadProgressPct = document.getElementById('uploadProgressPct');
+  const uploadProgressBar = document.getElementById('uploadProgressBar');
+  const mediaEmptyNotice = document.getElementById('mediaEmptyNotice');
+  const mediaFilesList = document.getElementById('mediaFilesList');
   const participantsTabCount = document.getElementById('participantsTabCount');
   const participantsTotalNum = document.getElementById('participantsTotalNum');
   const participantsList = document.getElementById('participantsList');
@@ -103,6 +136,8 @@
   const changeNameInput = document.getElementById('changeNameInput');
   const btnCancelChangeName = document.getElementById('btnCancelChangeName');
   const mobileWarningModal = document.getElementById('mobileWarningModal');
+  const btnMobileStreamCamera = document.getElementById('btnMobileStreamCamera');
+  const btnMobileUploadMedia = document.getElementById('btnMobileUploadMedia');
   const btnDismissMobileWarning = document.getElementById('btnDismissMobileWarning');
   const toastContainer = document.getElementById('toastContainer');
 
@@ -125,10 +160,15 @@
   }
 
   function detectMobileCapabilities() {
-    const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-    if (isMobile) {
+    const check = ScreenShareManager.canShareScreen();
+    if (check.isMobile) {
       if (emptyMobileNote) emptyMobileNote.classList.remove('hidden');
-      if (emptyStateShareBtnText) emptyStateShareBtnText.textContent = 'Invite Friends to Stream';
+      if (emptyStateShareBtnText) {
+        emptyStateShareBtnText.textContent = check.supported ? 'Share Screen' : 'Broadcast / Camera';
+      }
+      if (shareBtnLabel && !isSharingLocalScreen) {
+        shareBtnLabel.textContent = check.supported ? 'Share Screen' : 'Broadcast';
+      }
     }
   }
 
@@ -297,14 +337,24 @@
       updateRoomHeaderUI(data.room.id, data.room.name);
       renderParticipantsList(data.participants);
 
-      // Load persistent chat history
+      // Load persistent chat history & shared media list
       ChatManager.loadHistory(data.messages);
+      roomMediaList = Array.isArray(data.mediaList) ? data.mediaList : [];
+      renderMediaFilesList();
 
       // If someone is already sharing screen, show live banner and ensure WebRTC stream
       if (data.screenSharer) {
+        hideSharedMediaStage();
         if (data.screenSharer.socketId !== socket.id) {
           handleRemoteScreenActive(data.screenSharer.userName);
           ScreenShareManager.ensureViewerStream(data.screenSharer);
+        }
+      } else if (data.activeMedia) {
+        const mediaItem = roomMediaList.find((m) => m.id === data.activeMedia.mediaId);
+        if (mediaItem) {
+          showSharedMediaStage(mediaItem, data.activeMedia);
+        } else {
+          handleScreenInactive();
         }
       } else {
         handleScreenInactive();
@@ -313,9 +363,50 @@
       showToast(`Welcome to ${data.room.name}!`, 'success');
     });
 
+    // Shared media events
+    socket.on('media:uploaded', (mediaItem) => {
+      if (!mediaItem) return;
+      if (!roomMediaList.some((m) => m.id === mediaItem.id)) {
+        roomMediaList.unshift(mediaItem);
+        renderMediaFilesList();
+      }
+    });
+
+    socket.on('media:presented', ({ media, activeMedia }) => {
+      if (!media) return;
+      if (!roomMediaList.some((m) => m.id === media.id)) {
+        roomMediaList.unshift(media);
+        renderMediaFilesList();
+      }
+      showSharedMediaStage(media, activeMedia);
+    });
+
+    socket.on('media:synced', (syncData) => {
+      applyRemoteMediaSync(syncData);
+    });
+
+    socket.on('media:closed', () => {
+      hideSharedMediaStage();
+      if (!ScreenShareManager.isBroadcasting && !ScreenShareManager.currentSharerSocketId) {
+        noStreamPlaceholder.classList.remove('hidden');
+      }
+    });
+
+    socket.on('media:deleted', ({ mediaId }) => {
+      roomMediaList = roomMediaList.filter((m) => m.id !== mediaId);
+      if (currentActiveMedia && currentActiveMedia.id === mediaId) {
+        hideSharedMediaStage();
+        if (!ScreenShareManager.isBroadcasting && !ScreenShareManager.currentSharerSocketId) {
+          noStreamPlaceholder.classList.remove('hidden');
+        }
+      }
+      renderMediaFilesList();
+    });
+
     // Screen sharing started in room
     socket.on('screen:started', (sharerInfo) => {
       console.log('[App] Screen share started by:', sharerInfo.userName);
+      hideSharedMediaStage();
       if (sharerInfo.socketId !== socket.id) {
         handleRemoteScreenActive(sharerInfo.userName);
       }
@@ -397,12 +488,20 @@
 
         presenterOverlay.classList.remove('hidden');
         if (isLocal) {
-          presenterOverlayText.textContent = 'You are sharing your screen';
-        } else if (mainScreenVideo.videoWidth > 0) {
-          presenterOverlayText.textContent = `${activeSharerLabel} is sharing their screen`;
-          ScreenShareManager.notifyVideoFrameReceived();
+          presenterOverlayText.textContent = sharerInfo.mode === 'camera'
+            ? 'You are streaming your camera'
+            : 'You are sharing your screen';
+          if (btnSwitchCamera) {
+            btnSwitchCamera.classList.toggle('hidden', sharerInfo.mode !== 'camera');
+          }
         } else {
-          presenterOverlayText.textContent = `Connecting to ${activeSharerLabel}'s screen...`;
+          if (btnSwitchCamera) btnSwitchCamera.classList.add('hidden');
+          if (mainScreenVideo.videoWidth > 0) {
+            presenterOverlayText.textContent = `${activeSharerLabel} is sharing their screen`;
+            ScreenShareManager.notifyVideoFrameReceived();
+          } else {
+            presenterOverlayText.textContent = `Connecting to ${activeSharerLabel}'s screen...`;
+          }
         }
 
         updateShareButtonState(isLocal);
@@ -513,6 +612,7 @@
     mainScreenVideo.muted = false;
     audioIconOn.classList.remove('hidden');
     audioIconMuted.classList.add('hidden');
+    if (btnSwitchCamera) btnSwitchCamera.classList.add('hidden');
     mainScreenVideo.classList.add('hidden');
     if (relayScreenCanvas) {
       const ctx = relayScreenCanvas.getContext('2d');
@@ -522,11 +622,14 @@
     videoFloatingControls.classList.add('hidden');
     presenterOverlay.classList.add('hidden');
     sharingLiveBadge.classList.add('hidden');
-    noStreamPlaceholder.classList.remove('hidden');
+    if (!currentActiveMedia) {
+      noStreamPlaceholder.classList.remove('hidden');
+    }
     updateShareButtonState(false);
   }
 
   function updateShareButtonState(isBroadcasting) {
+    const check = ScreenShareManager.canShareScreen();
     if (isBroadcasting) {
       btnToggleShareScreen.classList.remove('btn-primary');
       btnToggleShareScreen.classList.add('btn-danger-outline');
@@ -538,8 +641,248 @@
       btnToggleShareScreen.classList.add('btn-primary');
       shareIconStart.classList.remove('hidden');
       shareIconStop.classList.add('hidden');
-      shareBtnLabel.textContent = 'Share Screen';
+      shareBtnLabel.textContent = (check.isMobile && !check.supported) ? 'Broadcast' : 'Share Screen';
     }
+  }
+
+  // ==========================================================================
+  // Shared Media & File Upload Theater
+  // ==========================================================================
+  function formatFileSize(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    let idx = 0;
+    let val = bytes;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx++;
+    }
+    return `${val.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+  }
+
+  function getMediaCategoryIcon(category) {
+    if (category === 'video') return '🎬';
+    if (category === 'audio') return '🎵';
+    if (category === 'image') return '🖼️';
+    if (category === 'pdf') return '📄';
+    if (category === 'text') return '📝';
+    return '📦';
+  }
+
+  function uploadFileToRoom(file, { autoPresent = true } = {}) {
+    if (!file || !currentRoomId) {
+      showToast('Join a room first before uploading.', 'error');
+      return;
+    }
+
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('uploaderId', UserStorage.getUserId());
+    formData.append('uploaderName', UserStorage.getSavedUsername() || 'Member');
+    formData.append('autoPresent', autoPresent ? 'true' : 'false');
+
+    if (uploadProgressWrap) {
+      uploadProgressWrap.classList.remove('hidden');
+      uploadProgressName.textContent = file.name;
+      uploadProgressPct.textContent = '0%';
+      uploadProgressBar.style.width = '0%';
+    }
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/api/rooms/${encodeURIComponent(currentRoomId)}/upload`);
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && uploadProgressWrap) {
+        const pct = Math.round((e.loaded / e.total) * 100);
+        uploadProgressPct.textContent = `${pct}%`;
+        uploadProgressBar.style.width = `${pct}%`;
+      }
+    };
+
+    xhr.onload = () => {
+      if (uploadProgressWrap) {
+        uploadProgressWrap.classList.add('hidden');
+      }
+      try {
+        const data = JSON.parse(xhr.responseText);
+        if (xhr.status >= 200 && xhr.status < 300 && data.success) {
+          showToast(`Uploaded ${file.name}!`, 'success');
+        } else {
+          showToast(data.error || 'Upload failed.', 'error');
+        }
+      } catch (err) {
+        showToast('Upload failed.', 'error');
+      }
+    };
+
+    xhr.onerror = () => {
+      if (uploadProgressWrap) {
+        uploadProgressWrap.classList.add('hidden');
+      }
+      showToast('Network error while uploading file.', 'error');
+    };
+
+    xhr.send(formData);
+  }
+
+  function renderMediaFilesList() {
+    if (!mediaFilesList || !mediaTabCount || !mediaEmptyNotice) return;
+    mediaTabCount.textContent = roomMediaList.length;
+    mediaEmptyNotice.classList.toggle('hidden', roomMediaList.length > 0);
+    mediaFilesList.innerHTML = '';
+
+    for (const item of roomMediaList) {
+      const isActive = currentActiveMedia && currentActiveMedia.id === item.id;
+      const li = document.createElement('li');
+      li.className = `media-file-item ${isActive ? 'active' : ''}`;
+      li.innerHTML = `
+        <div class="media-item-main">
+          <div class="media-item-icon">${getMediaCategoryIcon(item.category)}</div>
+          <div class="media-item-info">
+            <div class="media-item-name" title="${escapeHTML(item.name)}">${escapeHTML(item.name)}</div>
+            <div class="media-item-meta">${escapeHTML(item.uploaderName)} • ${formatFileSize(item.size)}</div>
+          </div>
+        </div>
+        <div class="media-item-actions">
+          <button type="button" class="btn btn-primary btn-xs btn-present-media">${isActive ? 'Showing' : 'Watch'}</button>
+          <a href="${escapeHTML(item.url)}" download="${escapeHTML(item.name)}" class="btn btn-secondary btn-xs" title="Download">⬇</a>
+          <button type="button" class="btn btn-danger-outline btn-xs btn-delete-media" title="Delete">✕</button>
+        </div>
+      `;
+
+      li.querySelector('.btn-present-media').addEventListener('click', () => {
+        if (socket && currentRoomId) {
+          socket.emit('media:present', { mediaId: item.id });
+        }
+      });
+
+      li.querySelector('.btn-delete-media').addEventListener('click', () => {
+        if (socket && currentRoomId) {
+          socket.emit('media:delete', { mediaId: item.id });
+        }
+      });
+
+      mediaFilesList.appendChild(li);
+    }
+  }
+
+  function hideSharedMediaStage() {
+    currentActiveMedia = null;
+    if (sharedMediaVideo) {
+      sharedMediaVideo.pause();
+      sharedMediaVideo.removeAttribute('src');
+      sharedMediaVideo.load();
+      sharedMediaVideo.classList.add('hidden');
+    }
+    if (sharedMediaAudio) {
+      sharedMediaAudio.pause();
+      sharedMediaAudio.removeAttribute('src');
+      sharedMediaAudio.load();
+    }
+    if (sharedMediaAudioBox) sharedMediaAudioBox.classList.add('hidden');
+    if (sharedMediaImage) {
+      sharedMediaImage.removeAttribute('src');
+      sharedMediaImage.classList.add('hidden');
+    }
+    if (sharedMediaFrame) {
+      sharedMediaFrame.removeAttribute('src');
+      sharedMediaFrame.classList.add('hidden');
+    }
+    if (sharedMediaText) {
+      sharedMediaText.textContent = '';
+      sharedMediaText.classList.add('hidden');
+    }
+    if (sharedMediaFileCard) sharedMediaFileCard.classList.add('hidden');
+    if (sharedMediaContainer) sharedMediaContainer.classList.add('hidden');
+    renderMediaFilesList();
+  }
+
+  async function showSharedMediaStage(media, activeState) {
+    if (!media || !sharedMediaContainer) return;
+
+    // Reset screen share visuals if any (without stopping unless needed)
+    mainScreenVideo.classList.add('hidden');
+    if (relayScreenCanvas) relayScreenCanvas.classList.add('hidden');
+    noStreamPlaceholder.classList.add('hidden');
+    videoFloatingControls.classList.add('hidden');
+    presenterOverlay.classList.add('hidden');
+    sharingLiveBadge.classList.add('hidden');
+
+    hideSharedMediaStage();
+    currentActiveMedia = media;
+    sharedMediaContainer.classList.remove('hidden');
+    sharedMediaTitle.textContent = `${media.name} (${activeState?.presenterName || media.uploaderName})`;
+    sharedMediaDownloadBtn.href = media.url;
+    sharedMediaDownloadBtn.setAttribute('download', media.name);
+
+    if (media.category === 'video') {
+      sharedMediaVideo.src = media.url;
+      sharedMediaVideo.classList.remove('hidden');
+      applyRemoteMediaSync(activeState || { mediaId: media.id, isPlaying: false, currentTime: 0 }, true);
+    } else if (media.category === 'audio') {
+      sharedMediaAudioName.textContent = media.name;
+      sharedMediaAudio.src = media.url;
+      sharedMediaAudioBox.classList.remove('hidden');
+      applyRemoteMediaSync(activeState || { mediaId: media.id, isPlaying: false, currentTime: 0 }, true);
+    } else if (media.category === 'image') {
+      sharedMediaImage.src = media.url;
+      sharedMediaImage.classList.remove('hidden');
+    } else if (media.category === 'pdf') {
+      sharedMediaFrame.src = media.url;
+      sharedMediaFrame.classList.remove('hidden');
+    } else if (media.category === 'text') {
+      sharedMediaText.textContent = 'Loading preview...';
+      sharedMediaText.classList.remove('hidden');
+      try {
+        const res = await fetch(`/api/rooms/${encodeURIComponent(currentRoomId)}/media/${encodeURIComponent(media.id)}/text`);
+        const data = await res.json();
+        sharedMediaText.textContent = data.text || '(Empty file)';
+      } catch (e) {
+        sharedMediaText.textContent = 'Unable to preview text file. Use Download button above.';
+      }
+    } else {
+      sharedMediaFileName.textContent = media.name;
+      sharedMediaFileInfo.textContent = `${formatFileSize(media.size)} • Uploaded by ${media.uploaderName}`;
+      sharedMediaFileCardDownload.href = media.url;
+      sharedMediaFileCardDownload.setAttribute('download', media.name);
+      sharedMediaFileCard.classList.remove('hidden');
+    }
+
+    renderMediaFilesList();
+  }
+
+  function applyRemoteMediaSync(syncData, initialLoad = false) {
+    if (!currentActiveMedia || !syncData || syncData.mediaId !== currentActiveMedia.id) return;
+    const player = currentActiveMedia.category === 'video'
+      ? sharedMediaVideo
+      : currentActiveMedia.category === 'audio'
+        ? sharedMediaAudio
+        : null;
+    if (!player) return;
+
+    isApplyingRemoteSync = true;
+    const targetTime = Number(syncData.currentTime);
+    if (Number.isFinite(targetTime) && Math.abs((player.currentTime || 0) - targetTime) > (initialLoad ? 0.2 : 1.0)) {
+      try {
+        player.currentTime = targetTime;
+      } catch (e) {}
+    }
+
+    if (syncData.isPlaying) {
+      player.play().catch(() => {
+        if (player === sharedMediaVideo) {
+          player.muted = true;
+          player.play().catch(() => {});
+          showToast('Synced video started muted. Unmute in player controls.', 'info');
+        }
+      });
+    } else if (!initialLoad) {
+      player.pause();
+    }
+
+    setTimeout(() => {
+      isApplyingRemoteSync = false;
+    }, 250);
   }
 
   // ==========================================================================
@@ -598,9 +941,12 @@
   function leaveRoom() {
     if (!currentRoomId) return;
 
-    // Reset WebRTC state (stops local share if active and closes remote peer connections)
+    // Reset WebRTC & shared media state
     ScreenShareManager.reset();
+    hideSharedMediaStage();
     handleScreenInactive();
+    roomMediaList = [];
+    renderMediaFilesList();
 
     if (socket) {
       socket.emit('room:leave');
@@ -806,7 +1152,7 @@
       }
     });
 
-    // 7. Screen Sharing Toggle Button
+    // 7. Screen Sharing & Mobile Broadcast Toggle Button
     const triggerShareScreen = async () => {
       if (isSharingLocalScreen) {
         ScreenShareManager.stopScreenShare();
@@ -819,25 +1165,125 @@
           } else if (err.message === 'PERMISSION_DENIED') {
             showToast('Screen sharing permission cancelled.', 'error');
           } else {
-            showToast(err.message || 'Could not start screen sharing.', 'error');
+            const check = ScreenShareManager.canShareScreen();
+            if (check.isMobile) {
+              mobileWarningModal.classList.remove('hidden');
+            } else {
+              showToast(err.message || 'Could not start screen sharing.', 'error');
+            }
           }
         }
       }
     };
 
     btnToggleShareScreen.addEventListener('click', triggerShareScreen);
-    emptyStateShareBtn.addEventListener('click', () => {
-      const isMobile = /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
-      if (isMobile) {
-        copyRoomLink();
-        showToast('Invite link copied! 📋 Send to a friend on PC/Mac to broadcast.', 'success');
-      } else {
-        triggerShareScreen();
-      }
-    });
+    emptyStateShareBtn.addEventListener('click', triggerShareScreen);
+
+    if (btnMobileStreamCamera) {
+      btnMobileStreamCamera.addEventListener('click', async () => {
+        mobileWarningModal.classList.add('hidden');
+        try {
+          await ScreenShareManager.startCameraShare(() => currentParticipants, 'environment');
+          showToast('Live camera broadcast started!', 'success');
+        } catch (err) {
+          showToast(err.message === 'PERMISSION_DENIED'
+            ? 'Camera/mic permission cancelled.'
+            : (err.message || 'Could not start camera broadcast.'), 'error');
+        }
+      });
+    }
+
+    if (btnSwitchCamera) {
+      btnSwitchCamera.addEventListener('click', async () => {
+        try {
+          await ScreenShareManager.switchCamera();
+        } catch (err) {
+          showToast('Could not switch camera: ' + err.message, 'error');
+        }
+      });
+    }
+
+    if (btnMobileUploadMedia) {
+      btnMobileUploadMedia.addEventListener('click', () => {
+        mobileWarningModal.classList.add('hidden');
+        if (roomFileInput) roomFileInput.click();
+      });
+    }
+
     btnDismissMobileWarning.addEventListener('click', () => {
       mobileWarningModal.classList.add('hidden');
     });
+
+    // 7b. Shared Media Upload, Drag-Drop & Synced Controls
+    const openFilePicker = () => {
+      if (roomFileInput) roomFileInput.click();
+    };
+    if (btnDockUploadMedia) btnDockUploadMedia.addEventListener('click', openFilePicker);
+    if (emptyStateUploadBtn) emptyStateUploadBtn.addEventListener('click', openFilePicker);
+    if (btnTabUploadFile) btnTabUploadFile.addEventListener('click', openFilePicker);
+
+    if (roomFileInput) {
+      roomFileInput.addEventListener('change', (e) => {
+        const file = e.target.files && e.target.files[0];
+        if (file) {
+          uploadFileToRoom(file, { autoPresent: true });
+        }
+        roomFileInput.value = '';
+      });
+    }
+
+    if (theaterWrapper && stageDropOverlay) {
+      let dragDepth = 0;
+      theaterWrapper.addEventListener('dragenter', (e) => {
+        if (!currentRoomId) return;
+        e.preventDefault();
+        dragDepth++;
+        stageDropOverlay.classList.remove('hidden');
+      });
+      theaterWrapper.addEventListener('dragover', (e) => {
+        if (!currentRoomId) return;
+        e.preventDefault();
+      });
+      theaterWrapper.addEventListener('dragleave', () => {
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) stageDropOverlay.classList.add('hidden');
+      });
+      theaterWrapper.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dragDepth = 0;
+        stageDropOverlay.classList.add('hidden');
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (file && currentRoomId) {
+          uploadFileToRoom(file, { autoPresent: true });
+        }
+      });
+    }
+
+    if (btnCloseSharedMedia) {
+      btnCloseSharedMedia.addEventListener('click', () => {
+        if (socket && currentRoomId) {
+          socket.emit('media:close');
+        }
+      });
+    }
+
+    const bindMediaSyncEvents = (el) => {
+      if (!el) return;
+      const emitSync = (action) => {
+        if (isApplyingRemoteSync || !socket || !currentRoomId || !currentActiveMedia) return;
+        socket.emit('media:sync', {
+          mediaId: currentActiveMedia.id,
+          action,
+          currentTime: el.currentTime || 0,
+          playbackRate: el.playbackRate || 1
+        });
+      };
+      el.addEventListener('play', () => emitSync('play'));
+      el.addEventListener('pause', () => emitSync('pause'));
+      el.addEventListener('seeked', () => emitSync(el.paused ? 'pause' : 'play'));
+    };
+    bindMediaSyncEvents(sharedMediaVideo);
+    bindMediaSyncEvents(sharedMediaAudio);
 
     // 8. Chat Form Submit
     chatForm.addEventListener('submit', (e) => {
@@ -865,21 +1311,22 @@
     });
 
     // 10. Sidebar Tab Switches
-    tabBtnChat.addEventListener('click', () => {
-      tabBtnChat.classList.add('active');
-      tabBtnParticipants.classList.remove('active');
-      chatTab.classList.add('active');
-      participantsTab.classList.remove('active');
-      ChatManager.setTabActive(true);
-    });
+    const activateSidebarTab = (tabName) => {
+      const tabs = [
+        { name: 'chat', btn: tabBtnChat, pane: chatTab },
+        { name: 'media', btn: tabBtnMedia, pane: mediaTab },
+        { name: 'participants', btn: tabBtnParticipants, pane: participantsTab }
+      ];
+      for (const t of tabs) {
+        if (t.btn) t.btn.classList.toggle('active', t.name === tabName);
+        if (t.pane) t.pane.classList.toggle('active', t.name === tabName);
+      }
+      ChatManager.setTabActive(tabName === 'chat');
+    };
 
-    tabBtnParticipants.addEventListener('click', () => {
-      tabBtnParticipants.classList.add('active');
-      tabBtnChat.classList.remove('active');
-      participantsTab.classList.add('active');
-      chatTab.classList.remove('active');
-      ChatManager.setTabActive(false);
-    });
+    tabBtnChat.addEventListener('click', () => activateSidebarTab('chat'));
+    if (tabBtnMedia) tabBtnMedia.addEventListener('click', () => activateSidebarTab('media'));
+    tabBtnParticipants.addEventListener('click', () => activateSidebarTab('participants'));
 
     // 11. Mobile Stage & Chat Controls
     if (btnMobileToggleStage) {

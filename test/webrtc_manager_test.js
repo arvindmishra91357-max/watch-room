@@ -111,9 +111,10 @@ function loadScreenShareManager() {
     clearTimeout,
     fetch: async () => ({ ok: false }),
     navigator: {
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+      userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36',
       mediaDevices: {
-        getDisplayMedia: async () => mockStream
+        getDisplayMedia: async () => mockStream,
+        getUserMedia: async () => mockStream
       }
     },
     MediaStream: MockMediaStream,
@@ -147,6 +148,11 @@ async function runTests() {
     onError: () => {}
   });
   assert.strictEqual(hostSocket.listenerCount('screen:offer-requested'), 1, 'Expected single listener on screen:offer-requested');
+
+  const cap = hostMgr.canShareScreen();
+  assert.strictEqual(cap.isMobile, true, 'Should detect mobile UA');
+  assert.strictEqual(cap.supported, true, 'Should NOT block mobile when getDisplayMedia exists');
+  assert.strictEqual(cap.hasCamera, true, 'Should report camera support');
 
   const participants = [
     { socketId: 'host-sock', userName: 'Host' },

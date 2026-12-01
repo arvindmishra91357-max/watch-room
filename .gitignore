@@ -1,6 +1,7 @@
 # Dependencies
 node_modules/
 package-lock.json
+uploads/
 
 # Temporary files & logs
 npm-debug.log*

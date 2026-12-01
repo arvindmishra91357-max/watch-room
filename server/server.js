@@ -1,13 +1,20 @@
 const express = require('express');
 const http = require('http');
 const path = require('path');
+const fs = require('fs');
 const cors = require('cors');
+const multer = require('multer');
+const { v4: uuidv4 } = require('uuid');
 const { Server } = require('socket.io');
 const store = require('./store');
 const { setupSocket } = require('./socketHandler');
 
 const app = express();
 const server = http.createServer(app);
+const UPLOADS_DIR = path.join(__dirname, '..', 'uploads');
+if (!fs.existsSync(UPLOADS_DIR)) {
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+}
 
 // Setup Socket.IO with CORS enabled for any host/origin (required for Render HTTPS & custom domains)
 const io = new Server(server, {
@@ -24,6 +31,45 @@ const io = new Server(server, {
 app.use(cors());
 app.use(express.json());
 app.use(express.static(path.join(__dirname, '..', 'public')));
+app.use('/uploads', express.static(UPLOADS_DIR));
+
+function categorizeMedia(mimeType = '', fileName = '') {
+  const mime = String(mimeType).toLowerCase();
+  const ext = path.extname(String(fileName)).toLowerCase();
+  if (mime.startsWith('video/') || ['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi', '.ogv'].includes(ext)) return 'video';
+  if (mime.startsWith('audio/') || ['.mp3', '.wav', '.ogg', '.m4a', '.aac', '.flac'].includes(ext)) return 'audio';
+  if (mime.startsWith('image/') || ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp'].includes(ext)) return 'image';
+  if (mime === 'application/pdf' || ext === '.pdf') return 'pdf';
+  if (
+    mime.startsWith('text/') ||
+    mime === 'application/json' ||
+    ['.txt', '.md', '.json', '.csv', '.log', '.js', '.ts', '.py', '.html', '.css', '.xml', '.yml', '.yaml'].includes(ext)
+  ) {
+    return 'text';
+  }
+  return 'file';
+}
+
+const uploadStorage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    const cleanRoomId = String(req.params.roomId || 'default').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    const roomDir = path.join(UPLOADS_DIR, cleanRoomId || 'default');
+    fs.mkdirSync(roomDir, { recursive: true });
+    cb(null, roomDir);
+  },
+  filename: (req, file, cb) => {
+    const ext = path.extname(file.originalname || '').slice(0, 16);
+    const base = path.basename(file.originalname || 'file', ext).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60) || 'file';
+    cb(null, `${Date.now()}-${uuidv4().slice(0, 8)}-${base}${ext}`);
+  }
+});
+
+const uploadMiddleware = multer({
+  storage: uploadStorage,
+  limits: {
+    fileSize: 200 * 1024 * 1024 // 200 MB max per file
+  }
+});
 
 // Generate clean, memorable room code
 function generateRoomCode() {
@@ -149,6 +195,125 @@ app.get('/api/rooms/:roomId', (req, res) => {
   } catch (err) {
     console.error('[API] /api/rooms/:roomId error:', err);
     res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Upload media or any file to a room
+app.post('/api/rooms/:roomId/upload', (req, res) => {
+  uploadMiddleware.single('file')(req, res, (err) => {
+    if (err) {
+      const msg = err.code === 'LIMIT_FILE_SIZE'
+        ? 'File is too large (max 200 MB).'
+        : (err.message || 'Upload failed.');
+      return res.status(400).json({ success: false, error: msg });
+    }
+
+    try {
+      const cleanRoomId = String(req.params.roomId || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      if (!cleanRoomId || !req.file) {
+        return res.status(400).json({ success: false, error: 'Room ID and file are required.' });
+      }
+
+      if (!store.getRoom(cleanRoomId)) {
+        store.createRoom(cleanRoomId, `Room ${cleanRoomId.toUpperCase()}`, req.body.uploaderId, req.body.uploaderName);
+      }
+
+      const uploaderId = String(req.body.uploaderId || 'guest').trim();
+      const uploaderName = String(req.body.uploaderName || 'Member').trim().slice(0, 30);
+      const autoPresent = req.body.autoPresent === 'true';
+      const category = categorizeMedia(req.file.mimetype, req.file.originalname);
+
+      const mediaItem = {
+        id: uuidv4(),
+        roomId: cleanRoomId,
+        name: String(req.file.originalname || 'Uploaded file').slice(0, 140),
+        storedName: req.file.filename,
+        mimeType: req.file.mimetype || 'application/octet-stream',
+        category,
+        size: req.file.size,
+        url: `/uploads/${encodeURIComponent(cleanRoomId)}/${encodeURIComponent(req.file.filename)}`,
+        uploaderId,
+        uploaderName,
+        uploadedAt: new Date().toISOString()
+      };
+
+      store.addMedia(cleanRoomId, mediaItem);
+      io.to(cleanRoomId).emit('media:uploaded', mediaItem);
+
+      const sysMsg = store.addMessage(cleanRoomId, {
+        id: uuidv4(),
+        senderId: 'system',
+        senderName: 'System',
+        text: `${uploaderName} uploaded ${mediaItem.name}`,
+        timestamp: new Date().toISOString()
+      });
+      io.to(cleanRoomId).emit('chat:message', sysMsg);
+
+      let activeMedia = store.getActiveMedia(cleanRoomId);
+      if (autoPresent) {
+        if (store.getScreenSharer(cleanRoomId)) {
+          store.setScreenSharer(cleanRoomId, null);
+          io.to(cleanRoomId).emit('screen:stopped');
+          io.to(cleanRoomId).emit('room:participants-updated', store.getParticipants(cleanRoomId));
+        }
+        activeMedia = store.setActiveMedia(cleanRoomId, {
+          mediaId: mediaItem.id,
+          presenterId: uploaderId,
+          presenterName: uploaderName,
+          isPlaying: category === 'video' || category === 'audio',
+          currentTime: 0,
+          playbackRate: 1,
+          updatedAt: new Date().toISOString()
+        });
+        io.to(cleanRoomId).emit('media:presented', { media: mediaItem, activeMedia });
+      }
+
+      res.status(201).json({
+        success: true,
+        media: mediaItem,
+        activeMedia
+      });
+    } catch (uploadErr) {
+      console.error('[API] upload error:', uploadErr);
+      res.status(500).json({ success: false, error: 'Failed to process uploaded file.' });
+    }
+  });
+});
+
+// List uploaded media in a room
+app.get('/api/rooms/:roomId/media', (req, res) => {
+  const cleanRoomId = String(req.params.roomId || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+  res.json({
+    mediaList: store.getMediaList(cleanRoomId),
+    activeMedia: store.getActiveMedia(cleanRoomId)
+  });
+});
+
+// Safe text preview for uploaded text/code files
+app.get('/api/rooms/:roomId/media/:mediaId/text', (req, res) => {
+  try {
+    const cleanRoomId = String(req.params.roomId || '').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
+    const media = store.getMediaById(cleanRoomId, req.params.mediaId);
+    if (!media) {
+      return res.status(404).json({ error: 'File not found' });
+    }
+    const filePath = path.join(UPLOADS_DIR, cleanRoomId, media.storedName);
+    if (!fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'File missing on disk' });
+    }
+    const maxBytes = 200 * 1024;
+    const stat = fs.statSync(filePath);
+    const fd = fs.openSync(filePath, 'r');
+    const len = Math.min(stat.size, maxBytes);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, 0);
+    fs.closeSync(fd);
+    res.json({
+      text: buf.toString('utf-8'),
+      truncated: stat.size > maxBytes
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'Could not read text preview' });
   }
 });
 

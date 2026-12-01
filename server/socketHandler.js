@@ -1,6 +1,10 @@
 const { v4: uuidv4 } = require('uuid');
 const xss = require('xss');
+const fs = require('fs');
+const path = require('path');
 const store = require('./store');
+
+const UPLOADS_DIR = path.join(__dirname, '..', 'uploads');
 
 // Custom XSS sanitizer configuration
 const sanitizeOptions = {
@@ -52,6 +56,8 @@ function setupSocket(io) {
         const participants = store.getParticipants(cleanRoomId);
         const messages = store.getMessages(cleanRoomId);
         const screenSharer = store.getScreenSharer(cleanRoomId);
+        const mediaList = store.getMediaList(cleanRoomId);
+        const activeMedia = store.getActiveMedia(cleanRoomId);
 
         // Send full sync to the joining client
         socket.emit('room:joined', {
@@ -63,7 +69,9 @@ function setupSocket(io) {
           currentUserId: cleanUserId,
           participants,
           messages,
-          screenSharer
+          screenSharer,
+          mediaList,
+          activeMedia
         });
 
         // Notify other room participants
@@ -183,6 +191,12 @@ function setupSocket(io) {
         };
 
         store.setScreenSharer(roomId, sharerInfo);
+
+        // Screen share takes over stage from any presented uploaded media
+        if (store.getActiveMedia(roomId)) {
+          store.setActiveMedia(roomId, null);
+          io.to(roomId).emit('media:closed');
+        }
 
         // Tell all peers in the room that screen sharing has started
         io.to(roomId).emit('screen:started', sharerInfo);
@@ -325,6 +339,116 @@ function setupSocket(io) {
         });
       } catch (err) {
         console.error('[Socket] screen:relay-ack error:', err);
+      }
+    });
+
+    // 6d. Shared Uploaded Media Stage Controls (Present, Sync Play/Pause/Seek, Close, Delete)
+    socket.on('media:present', ({ mediaId, isPlaying } = {}) => {
+      try {
+        const { roomId, userId, userName } = socket.data;
+        if (!roomId || !mediaId) return;
+
+        const media = store.getMediaById(roomId, mediaId);
+        if (!media) {
+          return socket.emit('error:message', { message: 'Uploaded media not found.' });
+        }
+
+        if (store.getScreenSharer(roomId)) {
+          store.setScreenSharer(roomId, null);
+          io.to(roomId).emit('screen:stopped');
+          io.to(roomId).emit('room:participants-updated', store.getParticipants(roomId));
+        }
+
+        const activeMedia = store.setActiveMedia(roomId, {
+          mediaId: media.id,
+          presenterId: userId,
+          presenterSocketId: socket.id,
+          presenterName: userName,
+          isPlaying: isPlaying !== undefined ? Boolean(isPlaying) : (media.category === 'video' || media.category === 'audio'),
+          currentTime: 0,
+          playbackRate: 1,
+          updatedAt: new Date().toISOString()
+        });
+
+        io.to(roomId).emit('media:presented', { media, activeMedia });
+
+        const sysMsg = store.addMessage(roomId, {
+          id: uuidv4(),
+          senderId: 'system',
+          senderName: 'System',
+          text: `${userName} is showing ${media.name}`,
+          timestamp: new Date().toISOString()
+        });
+        io.to(roomId).emit('chat:message', sysMsg);
+      } catch (err) {
+        console.error('[Socket] media:present error:', err);
+      }
+    });
+
+    socket.on('media:sync', ({ mediaId, action, currentTime, playbackRate } = {}) => {
+      try {
+        const { roomId, userName } = socket.data;
+        if (!roomId || !mediaId) return;
+
+        const active = store.getActiveMedia(roomId);
+        if (!active || active.mediaId !== mediaId) return;
+
+        const isPlaying = action === 'play' ? true : action === 'pause' ? false : active.isPlaying;
+        const cleanTime = Number.isFinite(Number(currentTime)) ? Math.max(0, Number(currentTime)) : active.currentTime;
+        const cleanRate = Number.isFinite(Number(playbackRate)) ? Number(playbackRate) : (active.playbackRate || 1);
+
+        store.updateActiveMediaSync(roomId, {
+          isPlaying,
+          currentTime: cleanTime,
+          playbackRate: cleanRate
+        });
+
+        socket.to(roomId).emit('media:synced', {
+          mediaId,
+          action,
+          isPlaying,
+          currentTime: cleanTime,
+          playbackRate: cleanRate,
+          byUserName: userName
+        });
+      } catch (err) {
+        console.error('[Socket] media:sync error:', err);
+      }
+    });
+
+    socket.on('media:close', () => {
+      try {
+        const { roomId } = socket.data;
+        if (!roomId) return;
+        if (store.getActiveMedia(roomId)) {
+          store.setActiveMedia(roomId, null);
+          io.to(roomId).emit('media:closed');
+        }
+      } catch (err) {
+        console.error('[Socket] media:close error:', err);
+      }
+    });
+
+    socket.on('media:delete', ({ mediaId } = {}) => {
+      try {
+        const { roomId } = socket.data;
+        if (!roomId || !mediaId) return;
+
+        const wasActive = store.getActiveMedia(roomId)?.mediaId === mediaId;
+        const removed = store.removeMedia(roomId, mediaId);
+        if (!removed) return;
+
+        const filePath = path.join(UPLOADS_DIR, roomId, removed.storedName);
+        if (fs.existsSync(filePath)) {
+          fs.unlink(filePath, () => {});
+        }
+
+        if (wasActive) {
+          io.to(roomId).emit('media:closed');
+        }
+        io.to(roomId).emit('media:deleted', { mediaId });
+      } catch (err) {
+        console.error('[Socket] media:delete error:', err);
       }
     });
 

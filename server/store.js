@@ -2,11 +2,15 @@ const fs = require('fs');
 const path = require('path');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
+const UPLOADS_DIR = path.join(__dirname, '..', 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'rooms_db.json');
 
-// Ensure data directory exists
+// Ensure data & uploads directories exist
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+if (!fs.existsSync(UPLOADS_DIR)) {
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
 
 class Store {
@@ -14,6 +18,8 @@ class Store {
     this.rooms = new Map(); // roomId -> { id, name, createdAt, hostId, hostName, screenSharer: null }
     this.messages = new Map(); // roomId -> Array<Message>
     this.activeParticipants = new Map(); // roomId -> Map<socketId, { socketId, userId, userName, joinedAt, isSharingScreen }>
+    this.roomMedia = new Map(); // roomId -> Array<MediaItem>
+    this.activeMedia = new Map(); // roomId -> ActiveMediaState | null
     this.loadFromDisk();
   }
 
@@ -33,6 +39,16 @@ class Store {
         if (parsed.messages) {
           for (const [id, msgs] of Object.entries(parsed.messages)) {
             this.messages.set(id, msgs);
+          }
+        }
+        if (parsed.roomMedia) {
+          for (const [id, items] of Object.entries(parsed.roomMedia)) {
+            const validItems = Array.isArray(items)
+              ? items.filter((item) => item && item.storedName && fs.existsSync(path.join(UPLOADS_DIR, id, item.storedName)))
+              : [];
+            if (validItems.length > 0) {
+              this.roomMedia.set(id, validItems);
+            }
           }
         }
         console.log(`[Store] Loaded ${this.rooms.size} rooms and message histories from persistent storage.`);
@@ -61,9 +77,15 @@ class Store {
         serializableMessages[id] = msgs.slice(-300);
       }
 
+      const serializableMedia = {};
+      for (const [id, items] of this.roomMedia.entries()) {
+        serializableMedia[id] = items.slice(-50);
+      }
+
       const payload = JSON.stringify({
         rooms: serializableRooms,
         messages: serializableMessages,
+        roomMedia: serializableMedia,
         lastSaved: new Date().toISOString()
       }, null, 2);
 
@@ -216,6 +238,70 @@ class Store {
   getMessages(roomId) {
     const cleanId = String(roomId).trim().toLowerCase();
     return this.messages.get(cleanId) || [];
+  }
+
+  addMedia(roomId, mediaItem) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    if (!this.roomMedia.has(cleanId)) {
+      this.roomMedia.set(cleanId, []);
+    }
+    const items = this.roomMedia.get(cleanId);
+    items.unshift(mediaItem);
+    if (items.length > 50) {
+      items.length = 50;
+    }
+    this.saveToDisk();
+    return mediaItem;
+  }
+
+  getMediaList(roomId) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    return this.roomMedia.get(cleanId) || [];
+  }
+
+  getMediaById(roomId, mediaId) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    const list = this.roomMedia.get(cleanId) || [];
+    return list.find((m) => m.id === mediaId) || null;
+  }
+
+  removeMedia(roomId, mediaId) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    const list = this.roomMedia.get(cleanId);
+    if (!list) return null;
+    const idx = list.findIndex((m) => m.id === mediaId);
+    if (idx === -1) return null;
+    const [removed] = list.splice(idx, 1);
+    const active = this.activeMedia.get(cleanId);
+    if (active && active.mediaId === mediaId) {
+      this.activeMedia.set(cleanId, null);
+    }
+    this.saveToDisk();
+    return removed;
+  }
+
+  setActiveMedia(roomId, activeState) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    this.activeMedia.set(cleanId, activeState || null);
+    return activeState || null;
+  }
+
+  getActiveMedia(roomId) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    return this.activeMedia.get(cleanId) || null;
+  }
+
+  updateActiveMediaSync(roomId, patch = {}) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    const current = this.activeMedia.get(cleanId);
+    if (!current) return null;
+    const updated = {
+      ...current,
+      ...patch,
+      updatedAt: new Date().toISOString()
+    };
+    this.activeMedia.set(cleanId, updated);
+    return updated;
   }
 }
 
