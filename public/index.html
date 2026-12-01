@@ -271,16 +271,28 @@
               <div id="sharedMediaContainer" class="shared-media-container hidden">
                 <div class="shared-media-header">
                   <div class="shared-media-meta">
-                    <span class="shared-media-badge">SHARED FILE</span>
+                    <span id="sharedMediaBadge" class="shared-media-badge">SHARED FILE</span>
                     <span id="sharedMediaTitle" class="shared-media-title">file</span>
                   </div>
                   <div class="shared-media-actions">
-                    <a id="sharedMediaDownloadBtn" href="#" download class="btn btn-secondary btn-xs" title="Download file">Download</a>
-                    <button id="btnCloseSharedMedia" type="button" class="btn btn-danger-outline btn-xs" title="Close from stage">Close</button>
+                    <button id="btnSharedMediaFullscreen" type="button" class="btn btn-secondary btn-xs" title="Toggle Fullscreen">⛶ Fullscreen</button>
+                    <a id="sharedMediaDownloadBtn" href="#" download class="btn btn-secondary btn-xs" title="Download file">⬇ Download</a>
+                    <button id="btnCloseSharedMedia" type="button" class="btn btn-danger-outline btn-xs" title="Close from stage">✕ Close</button>
                   </div>
                 </div>
                 <div class="shared-media-body">
                   <video id="sharedMediaVideo" class="shared-media-video hidden" controls playsinline></video>
+                  <div id="sharedMediaCodecFallback" class="shared-media-file-card hidden">
+                    <div class="file-card-icon">🎞️</div>
+                    <h4 id="codecFallbackTitle" class="file-card-name">Video codec not supported in browser</h4>
+                    <p id="codecFallbackDesc" class="file-card-info">
+                      This file (e.g. MKV with HEVC/H.265 or AC3 audio) cannot be decoded directly inside a browser tab. Play it in VLC / Media Player and share that window, or download it.
+                    </p>
+                    <div class="codec-fallback-actions">
+                      <button id="btnCodecFallbackShareScreen" type="button" class="btn btn-primary btn-sm">🖥️ Share Player Window</button>
+                      <a id="codecFallbackDownloadBtn" href="#" download class="btn btn-secondary btn-sm hidden">⬇ Download File</a>
+                    </div>
+                  </div>
                   <div id="sharedMediaAudioBox" class="shared-media-audio-box hidden">
                     <div class="audio-disc-icon">🎵</div>
                     <p id="sharedMediaAudioName" class="audio-file-title">Audio Track</p>
@@ -413,7 +425,10 @@
                       <polyline points="17 8 12 3 7 8"></polyline>
                       <line x1="12" y1="3" x2="12" y2="15"></line>
                     </svg>
-                    <span>Upload &amp; Watch</span>
+                    <span>Fast Upload</span>
+                  </button>
+                  <button id="emptyStateInstantBtn" type="button" class="btn btn-secondary btn-lg empty-upload-btn" title="Watch local movie immediately without upload wait">
+                    <span>⚡ Instant Watch</span>
                   </button>
                 </div>
               </div>

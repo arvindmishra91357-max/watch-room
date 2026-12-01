@@ -503,6 +503,22 @@
       }
 
       const stream = captureFn.call(videoEl);
+      // Wait briefly if tracks populate on the next frame after play()
+      if (stream && stream.getVideoTracks().length === 0) {
+        await new Promise((resolve) => {
+          let checks = 0;
+          const poll = () => {
+            if (stream.getVideoTracks().length > 0 || checks >= 10) {
+              resolve();
+            } else {
+              checks++;
+              setTimeout(poll, 50);
+            }
+          };
+          poll();
+        });
+      }
+
       if (!stream || stream.getVideoTracks().length === 0) {
         throw new Error('Could not capture video stream from this file format. Try Fast Upload instead.');
       }

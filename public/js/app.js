@@ -54,10 +54,17 @@
   const mainScreenVideo = document.getElementById('mainScreenVideo');
   const relayScreenCanvas = document.getElementById('relayScreenCanvas');
   const sharedMediaContainer = document.getElementById('sharedMediaContainer');
+  const sharedMediaBadge = document.getElementById('sharedMediaBadge');
   const sharedMediaTitle = document.getElementById('sharedMediaTitle');
+  const btnSharedMediaFullscreen = document.getElementById('btnSharedMediaFullscreen');
   const sharedMediaDownloadBtn = document.getElementById('sharedMediaDownloadBtn');
   const btnCloseSharedMedia = document.getElementById('btnCloseSharedMedia');
   const sharedMediaVideo = document.getElementById('sharedMediaVideo');
+  const sharedMediaCodecFallback = document.getElementById('sharedMediaCodecFallback');
+  const codecFallbackTitle = document.getElementById('codecFallbackTitle');
+  const codecFallbackDesc = document.getElementById('codecFallbackDesc');
+  const btnCodecFallbackShareScreen = document.getElementById('btnCodecFallbackShareScreen');
+  const codecFallbackDownloadBtn = document.getElementById('codecFallbackDownloadBtn');
   const sharedMediaAudioBox = document.getElementById('sharedMediaAudioBox');
   const sharedMediaAudioName = document.getElementById('sharedMediaAudioName');
   const sharedMediaAudio = document.getElementById('sharedMediaAudio');
@@ -75,6 +82,7 @@
   const emptyStateShareBtn = document.getElementById('emptyStateShareBtn');
   const emptyStateShareBtnText = document.getElementById('emptyStateShareBtnText');
   const emptyStateUploadBtn = document.getElementById('emptyStateUploadBtn');
+  const emptyStateInstantBtn = document.getElementById('emptyStateInstantBtn');
   const emptyMobileNote = document.getElementById('emptyMobileNote');
   const roomFileInput = document.getElementById('roomFileInput');
   const instantMovieInput = document.getElementById('instantMovieInput');
@@ -413,7 +421,10 @@
     // Screen sharing started in room
     socket.on('screen:started', (sharerInfo) => {
       console.log('[App] Screen share started by:', sharerInfo.userName);
-      hideSharedMediaStage();
+      // Do NOT clear local instant-movie stage when our own stream starts broadcasting
+      if (!isLocalInstantMovie || sharerInfo.socketId !== socket.id) {
+        hideSharedMediaStage();
+      }
       if (sharerInfo.socketId !== socket.id) {
         handleRemoteScreenActive(sharerInfo.userName);
       }
@@ -941,16 +952,42 @@
     }
   }
 
+  function showVideoCodecFallback(fileName, downloadUrl) {
+    if (sharedMediaVideo) {
+      sharedMediaVideo.pause();
+      sharedMediaVideo.classList.add('hidden');
+    }
+    if (sharedMediaCodecFallback) {
+      sharedMediaCodecFallback.classList.remove('hidden');
+      if (codecFallbackTitle) {
+        codecFallbackTitle.textContent = `${fileName || 'Video'} cannot play directly in browser`;
+      }
+      if (codecFallbackDownloadBtn) {
+        if (downloadUrl) {
+          codecFallbackDownloadBtn.href = downloadUrl;
+          codecFallbackDownloadBtn.setAttribute('download', fileName || 'video');
+          codecFallbackDownloadBtn.classList.remove('hidden');
+        } else {
+          codecFallbackDownloadBtn.classList.add('hidden');
+        }
+      }
+    }
+  }
+
   async function startInstantLocalMovie(file) {
     if (!file || !currentRoomId) return;
     try {
+      if (isSharingLocalScreen) {
+        ScreenShareManager.stopScreenShare();
+      }
+      hideSharedMediaStage();
+
       if (localInstantMovieUrl) {
         URL.revokeObjectURL(localInstantMovieUrl);
       }
       localInstantMovieUrl = URL.createObjectURL(file);
       isLocalInstantMovie = true;
 
-      hideSharedMediaStage();
       mainScreenVideo.classList.add('hidden');
       if (relayScreenCanvas) relayScreenCanvas.classList.add('hidden');
       noStreamPlaceholder.classList.add('hidden');
@@ -959,8 +996,13 @@
       sharingLiveBadge.classList.add('hidden');
 
       sharedMediaContainer.classList.remove('hidden');
-      sharedMediaTitle.textContent = `⚡ Instant Streaming: ${file.name}`;
+      if (sharedMediaBadge) {
+        sharedMediaBadge.textContent = '⚡ LIVE INSTANT STREAM';
+        sharedMediaBadge.classList.add('live-instant');
+      }
+      sharedMediaTitle.textContent = file.name;
       sharedMediaDownloadBtn.classList.add('hidden');
+      if (sharedMediaCodecFallback) sharedMediaCodecFallback.classList.add('hidden');
       sharedMediaVideo.src = localInstantMovieUrl;
       sharedMediaVideo.classList.remove('hidden');
 
@@ -971,7 +1013,7 @@
         };
         const onErr = () => {
           cleanup();
-          reject(new Error('Browser cannot play this video codec directly. Use Fast Upload instead.'));
+          reject(new Error('CODEC_UNSUPPORTED'));
         };
         const cleanup = () => {
           sharedMediaVideo.removeEventListener('loadeddata', onLoaded);
@@ -981,7 +1023,17 @@
         sharedMediaVideo.addEventListener('error', onErr);
       });
 
-      await sharedMediaVideo.play().catch(() => {});
+      if (sharedMediaVideo.videoWidth === 0 || sharedMediaVideo.videoHeight === 0) {
+        throw new Error('CODEC_UNSUPPORTED');
+      }
+
+      try {
+        await sharedMediaVideo.play();
+      } catch (playErr) {
+        sharedMediaVideo.muted = true;
+        await sharedMediaVideo.play().catch(() => {});
+      }
+
       await ScreenShareManager.startMediaElementStream(sharedMediaVideo, () => currentParticipants);
       showToast(`Streaming ${file.name} live with 0s upload wait!`, 'success');
     } catch (err) {
@@ -990,9 +1042,14 @@
         URL.revokeObjectURL(localInstantMovieUrl);
         localInstantMovieUrl = null;
       }
-      hideSharedMediaStage();
-      noStreamPlaceholder.classList.remove('hidden');
-      showToast(err.message || 'Could not start instant movie stream.', 'error');
+      if (err && err.message === 'CODEC_UNSUPPORTED') {
+        showVideoCodecFallback(file.name, null);
+        showToast('This video codec (e.g. MKV HEVC/AC3) is not supported by browser playback. Open it in VLC and click Share Player Window.', 'error');
+      } else {
+        hideSharedMediaStage();
+        noStreamPlaceholder.classList.remove('hidden');
+        showToast(err.message || 'Could not start instant movie stream.', 'error');
+      }
     }
   }
 
@@ -1040,10 +1097,17 @@
   function hideSharedMediaStage() {
     currentActiveMedia = null;
     if (sharedMediaVideo) {
+      sharedMediaVideo.onerror = null;
+      sharedMediaVideo.onloadedmetadata = null;
       sharedMediaVideo.pause();
       sharedMediaVideo.removeAttribute('src');
       sharedMediaVideo.load();
       sharedMediaVideo.classList.add('hidden');
+    }
+    if (sharedMediaCodecFallback) sharedMediaCodecFallback.classList.add('hidden');
+    if (sharedMediaBadge) {
+      sharedMediaBadge.textContent = 'SHARED FILE';
+      sharedMediaBadge.classList.remove('live-instant');
     }
     if (sharedMediaAudio) {
       sharedMediaAudio.pause();
@@ -1090,6 +1154,16 @@
     if (media.category === 'video') {
       sharedMediaVideo.src = media.url;
       sharedMediaVideo.classList.remove('hidden');
+      sharedMediaVideo.onerror = () => {
+        if (currentActiveMedia && currentActiveMedia.id === media.id) {
+          showVideoCodecFallback(media.name, media.url);
+        }
+      };
+      sharedMediaVideo.onloadedmetadata = () => {
+        if (currentActiveMedia && currentActiveMedia.id === media.id && sharedMediaVideo.videoWidth === 0) {
+          showVideoCodecFallback(media.name, media.url);
+        }
+      };
       applyRemoteMediaSync(activeState || { mediaId: media.id, isPlaying: false, currentTime: 0 }, true);
     } else if (media.category === 'audio') {
       sharedMediaAudioName.textContent = media.name;
@@ -1501,7 +1575,36 @@
     };
     if (btnDockUploadMedia) btnDockUploadMedia.addEventListener('click', openFilePicker);
     if (emptyStateUploadBtn) emptyStateUploadBtn.addEventListener('click', openFilePicker);
+    if (emptyStateInstantBtn) {
+      emptyStateInstantBtn.addEventListener('click', () => {
+        if (instantMovieInput) instantMovieInput.click();
+      });
+    }
     if (btnTabUploadFile) btnTabUploadFile.addEventListener('click', openFilePicker);
+    if (btnCodecFallbackShareScreen) {
+      btnCodecFallbackShareScreen.addEventListener('click', () => {
+        if (isLocalInstantMovie) {
+          ScreenShareManager.stopScreenShare();
+        } else {
+          hideSharedMediaStage();
+        }
+        triggerShareScreen();
+      });
+    }
+    if (btnSharedMediaFullscreen && theaterWrapper) {
+      btnSharedMediaFullscreen.addEventListener('click', () => {
+        const isFs = document.fullscreenElement || document.webkitFullscreenElement;
+        if (!isFs) {
+          if (theaterWrapper.requestFullscreen) {
+            theaterWrapper.requestFullscreen().catch(() => {});
+          } else if (sharedMediaVideo && sharedMediaVideo.webkitEnterFullscreen) {
+            sharedMediaVideo.webkitEnterFullscreen();
+          }
+        } else if (document.exitFullscreen) {
+          document.exitFullscreen();
+        }
+      });
+    }
     if (btnTabInstantMovie) {
       btnTabInstantMovie.addEventListener('click', () => {
         if (instantMovieInput) instantMovieInput.click();
