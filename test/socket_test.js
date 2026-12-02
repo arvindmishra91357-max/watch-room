@@ -82,7 +82,26 @@ async function runTest() {
   });
 
   clientArvind.emit('chat:send', { text: 'Hello everyone!' });
-  await rahulReceivedArvindMsg;
+  const arvindMsg = await rahulReceivedArvindMsg;
+
+  // Test chat message reaction toggle
+  const reactionAddPromise = new Promise((resolve) => {
+    clientArvind.once('chat:reaction-updated', (payload) => resolve(payload));
+  });
+  clientRahul.emit('chat:react', { messageId: arvindMsg.id, emoji: '🔥' });
+  const addedReact = await reactionAddPromise;
+  if (!addedReact || addedReact.messageId !== arvindMsg.id || !Array.isArray(addedReact.reactions['🔥'])) {
+    throw new Error('Expected chat reaction update');
+  }
+  const reactionToggleOffPromise = new Promise((resolve) => {
+    clientArvind.once('chat:reaction-updated', (payload) => resolve(payload));
+  });
+  clientRahul.emit('chat:react', { messageId: arvindMsg.id, emoji: '🔥' });
+  const removedReact = await reactionToggleOffPromise;
+  if (removedReact.reactions['🔥']) {
+    throw new Error('Expected toggling same emoji reaction to remove it');
+  }
+  console.log('✓ Public chat tap-reaction add & toggle-off synced cleanly.');
 
   // Rahul sends chat: "Hi bro!"
   const arvindReceivedRahulMsg = new Promise((resolve) => {
@@ -175,11 +194,25 @@ async function runTest() {
   if (!privMsg || privMsg.text !== 'Secret couple hello!') {
     throw new Error('Partner did not receive private couple message');
   }
-  await new Promise((r) => setTimeout(r, 80));
-  if (arvindReceivedPrivateMsg) {
-    throw new Error('Admin/outsider must NEVER receive private couple messages!');
+
+  // Test Private Couple Chat reaction stays strictly inside couple room
+  let arvindGotPrivateReaction = false;
+  clientArvind.on('private:reaction-updated', () => {
+    arvindGotPrivateReaction = true;
+  });
+  const snehaPrivReactPromise = new Promise((resolve) => {
+    clientSneha.once('private:reaction-updated', resolve);
+  });
+  clientRahul.emit('private:react', { privateRoomId: privateRoom.id, messageId: privMsg.id, emoji: '❤️' });
+  const privReact = await snehaPrivReactPromise;
+  if (!privReact || !Array.isArray(privReact.reactions['❤️'])) {
+    throw new Error('Partner did not receive private chat reaction');
   }
-  console.log('✓ Private couple room message delivered ONLY to password-verified couple.');
+  await new Promise((r) => setTimeout(r, 80));
+  if (arvindReceivedPrivateMsg || arvindGotPrivateReaction) {
+    throw new Error('Admin/outsider must NEVER receive private couple messages or reactions!');
+  }
+  console.log('✓ Private couple room message & reactions delivered ONLY to password-verified couple.');
 
   // Cleanup
   clientSneha.disconnect();

@@ -21,6 +21,7 @@ class Store {
     this.activeParticipants = new Map(); // roomId -> Map<socketId, { socketId, userId, userName, joinedAt, isSharingScreen }>
     this.roomMedia = new Map(); // roomId -> Array<MediaItem>
     this.activeMedia = new Map(); // roomId -> ActiveMediaState | null
+    this.messageReactions = new Map(); // roomId -> Map<messageId, { [emoji]: string[] }>
     this.privateChats = new Map(); // roomId -> Map<privateRoomId, PrivateRoom>
     this.loadFromDisk();
   }
@@ -375,6 +376,7 @@ class Store {
       creatorName: String(creatorName || 'User'),
       passwordHash: this.hashPrivatePassword(rawPass),
       memberSockets: new Set(creatorSocketId ? [creatorSocketId] : []),
+      reactions: new Map(),
       createdAt: new Date().toISOString()
     };
     map.set(privateRoomId, pr);
@@ -443,6 +445,60 @@ class Store {
     }
     return {
       privateRoom: this.sanitizePrivateRoom(pr),
+      memberSockets: Array.from(pr.memberSockets)
+    };
+  }
+
+  toggleReactionInMap(reactionMap, messageId, userId, emoji) {
+    const ALLOWED = new Set(['❤️', '😂', '🔥', '👍', '😮', '😢', '🎉', '👀']);
+    const cleanMsgId = String(messageId || '').trim();
+    const cleanUserId = String(userId || '').trim();
+    const cleanEmoji = String(emoji || '').trim();
+    if (!cleanMsgId || !cleanUserId || !ALLOWED.has(cleanEmoji)) return null;
+
+    let entry = reactionMap.get(cleanMsgId);
+    if (!entry) {
+      entry = {};
+      reactionMap.set(cleanMsgId, entry);
+      if (reactionMap.size > 300) {
+        const oldestKey = reactionMap.keys().next().value;
+        reactionMap.delete(oldestKey);
+      }
+    }
+
+    const users = Array.isArray(entry[cleanEmoji]) ? [...entry[cleanEmoji]] : [];
+    const idx = users.indexOf(cleanUserId);
+    if (idx >= 0) {
+      users.splice(idx, 1);
+    } else {
+      users.push(cleanUserId);
+    }
+    if (users.length === 0) {
+      delete entry[cleanEmoji];
+    } else {
+      entry[cleanEmoji] = users;
+    }
+    return { ...entry };
+  }
+
+  toggleMessageReaction(roomId, messageId, userId, emoji) {
+    const cleanId = String(roomId || '').trim().toLowerCase();
+    if (!cleanId) return null;
+    if (!this.messageReactions.has(cleanId)) {
+      this.messageReactions.set(cleanId, new Map());
+    }
+    return this.toggleReactionInMap(this.messageReactions.get(cleanId), messageId, userId, emoji);
+  }
+
+  togglePrivateMessageReaction(roomId, privateRoomId, socketId, messageId, userId, emoji) {
+    const cleanId = String(roomId || '').trim().toLowerCase();
+    const map = this.privateChats.get(cleanId);
+    const pr = map && map.get(privateRoomId);
+    if (!pr || !pr.memberSockets.has(socketId)) return null;
+    const reactions = this.toggleReactionInMap(pr.reactions, messageId, userId, emoji);
+    if (!reactions) return null;
+    return {
+      reactions,
       memberSockets: Array.from(pr.memberSockets)
     };
   }

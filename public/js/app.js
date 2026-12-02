@@ -256,6 +256,10 @@
     ChatManager.init({
       container: chatMessagesContainer,
       currentUserId: UserStorage.getUserId(),
+      onReact: (messageId, emoji) => {
+        if (!socket || !currentRoomId || !messageId || !emoji) return;
+        socket.emit('chat:react', { messageId, emoji });
+      },
       onUnreadChange: (count) => {
         if (count > 0) {
           chatTabUnreadBadge.textContent = count;
@@ -552,6 +556,22 @@
     socket.on('chat:message', (message) => {
       ChatManager.appendMessage(message);
       appendBigScreenChat(message, true);
+    });
+
+    socket.on('chat:reaction-updated', ({ messageId, reactions }) => {
+      if (!messageId) return;
+      ChatManager.updateReactions(messageId, reactions);
+    });
+
+    socket.on('private:reaction-updated', ({ privateRoomId, messageId, reactions }) => {
+      if (!activePrivateRoom || privateRoomId !== activePrivateRoom.id || !messageId) return;
+      ChatManager.updateContainerReactions(
+        privateMessagesContainer,
+        messageId,
+        reactions,
+        UserStorage.getUserId(),
+        emitPrivateReaction
+      );
     });
 
     // User renamed
@@ -2135,6 +2155,15 @@
     }
   }
 
+  function emitPrivateReaction(messageId, emoji) {
+    if (!socket || !currentRoomId || !activePrivateRoom || !messageId || !emoji) return;
+    socket.emit('private:react', {
+      privateRoomId: activePrivateRoom.id,
+      messageId,
+      emoji
+    });
+  }
+
   function appendPrivateMessage(msg) {
     if (!privateMessagesContainer || !msg) return;
     const isMe = String(msg.senderId) === String(UserStorage.getUserId());
@@ -2160,6 +2189,9 @@
 
     row.appendChild(header);
     row.appendChild(bubble);
+    if (msg.id) {
+      ChatManager.bindMessageReactions(row, bubble, msg.id, emitPrivateReaction);
+    }
     privateMessagesContainer.appendChild(row);
     privateMessagesContainer.scrollTop = privateMessagesContainer.scrollHeight;
 

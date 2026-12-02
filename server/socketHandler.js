@@ -127,6 +127,19 @@ function setupSocket(io) {
       }
     });
 
+    // 2b. Chat message reaction toggle
+    socket.on('chat:react', ({ messageId, emoji } = {}) => {
+      try {
+        const { roomId, userId } = socket.data;
+        if (!roomId || !userId || !messageId || !emoji) return;
+        const reactions = store.toggleMessageReaction(roomId, messageId, userId, emoji);
+        if (!reactions) return;
+        io.to(roomId).emit('chat:reaction-updated', { messageId, reactions });
+      } catch (err) {
+        console.error('[Socket] chat:react error:', err);
+      }
+    });
+
     // 3. User updates display name
     socket.on('user:change-name', ({ newName }) => {
       try {
@@ -576,6 +589,26 @@ function setupSocket(io) {
       } catch (err) {
         console.error('[Socket] private:send error:', err);
         socket.emit('private:error', { message: 'Failed to send private message.' });
+      }
+    });
+
+    socket.on('private:react', ({ privateRoomId, messageId, emoji } = {}) => {
+      try {
+        const { roomId, userId } = socket.data;
+        if (!roomId || !userId || !privateRoomId || !messageId || !emoji) return;
+
+        const res = store.togglePrivateMessageReaction(roomId, privateRoomId, socket.id, messageId, userId, emoji);
+        if (!res) return;
+
+        for (const memberSocketId of res.memberSockets) {
+          io.to(memberSocketId).emit('private:reaction-updated', {
+            privateRoomId,
+            messageId,
+            reactions: res.reactions
+          });
+        }
+      } catch (err) {
+        console.error('[Socket] private:react error:', err);
       }
     });
 

@@ -1778,6 +1778,104 @@ body::after {
   box-shadow: 0 4px 14px var(--primary-glow);
 }
 
+/* Tap-to-React Emoji Reactions on Chat Bubbles */
+.chat-message-row {
+  position: relative;
+}
+
+.chat-message-row .message-bubble {
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform 0.12s ease, filter 0.15s ease;
+  user-select: text;
+}
+
+.chat-message-row .message-bubble:active {
+  transform: scale(0.97);
+}
+
+.reaction-picker-bar {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 0;
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 8px;
+  border-radius: var(--radius-full);
+  background: hsla(222, 47%, 11%, 0.96);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid hsla(245, 70%, 70%, 0.45);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  animation: popPicker 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.chat-message-row.me .reaction-picker-bar {
+  left: auto;
+  right: 0;
+}
+
+@keyframes popPicker {
+  from { opacity: 0; transform: scale(0.85) translateY(4px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+.reaction-picker-btn {
+  background: transparent;
+  border: none;
+  font-size: 1.15rem;
+  line-height: 1;
+  padding: 4px 5px;
+  border-radius: 50%;
+  cursor: pointer;
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+
+.reaction-picker-btn:hover,
+.reaction-picker-btn:active {
+  transform: scale(1.24);
+  background: hsla(222, 35%, 30%, 0.65);
+}
+
+.message-reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.chat-message-row.me .message-reactions {
+  justify-content: flex-end;
+}
+
+.reaction-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-full);
+  background: hsla(222, 38%, 16%, 0.85);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-main);
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.reaction-pill:hover {
+  border-color: var(--primary);
+  background: hsla(245, 50%, 26%, 0.6);
+}
+
+.reaction-pill.reacted {
+  background: hsla(245, 75%, 56%, 0.25);
+  border-color: hsla(245, 86%, 68%, 0.75);
+  color: #fff;
+}
+
 /* Chat Input Section (Sticky at Bottom) */
 .chat-input-wrapper {
   padding: 12px 16px 14px;

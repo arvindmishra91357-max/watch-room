@@ -5,6 +5,8 @@
  */
 
 (function (window) {
+  const QUICK_REACTIONS = ['❤️', '😂', '🔥', '👍', '😮', '😢'];
+
   class ChatManager {
     constructor() {
       this.container = null;
@@ -12,12 +14,100 @@
       this.unreadCount = 0;
       this.isTabActive = true;
       this.onUnreadChange = null;
+      this.onReact = null;
+      this._docListenerBound = false;
     }
 
-    init({ container, currentUserId, onUnreadChange }) {
+    init({ container, currentUserId, onUnreadChange, onReact }) {
       this.container = container;
       this.currentUserId = currentUserId;
       this.onUnreadChange = onUnreadChange;
+      this.onReact = onReact || null;
+      if (!this._docListenerBound && typeof document !== 'undefined') {
+        this._docListenerBound = true;
+        document.addEventListener('click', (e) => {
+          if (!e.target.closest('.chat-message-row')) {
+            this.closeAllReactionPickers();
+          }
+        });
+      }
+    }
+
+    closeAllReactionPickers() {
+      if (typeof document === 'undefined') return;
+      document.querySelectorAll('.reaction-picker-bar').forEach((el) => el.remove());
+    }
+
+    bindMessageReactions(row, bubble, messageId, onReact) {
+      if (!row || !bubble || !messageId || !onReact) return;
+      row.setAttribute('data-message-id', messageId);
+      bubble.title = 'Tap to react';
+      bubble.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const existing = row.querySelector('.reaction-picker-bar');
+        this.closeAllReactionPickers();
+        if (existing) return;
+
+        const bar = document.createElement('div');
+        bar.className = 'reaction-picker-bar';
+        for (const emoji of QUICK_REACTIONS) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'reaction-picker-btn';
+          btn.textContent = emoji;
+          btn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            this.closeAllReactionPickers();
+            onReact(messageId, emoji);
+          });
+          bar.appendChild(btn);
+        }
+        row.appendChild(bar);
+      });
+    }
+
+    updateContainerReactions(container, messageId, reactions = {}, currentUserId, onReact) {
+      if (!container || !messageId) return;
+      const rows = container.querySelectorAll('.chat-message-row');
+      let targetRow = null;
+      for (const r of rows) {
+        if (r.getAttribute('data-message-id') === String(messageId)) {
+          targetRow = r;
+          break;
+        }
+      }
+      if (!targetRow) return;
+
+      let wrap = targetRow.querySelector('.message-reactions');
+      const entries = Object.entries(reactions || {}).filter(([, users]) => Array.isArray(users) && users.length > 0);
+      if (entries.length === 0) {
+        if (wrap) wrap.remove();
+        return;
+      }
+
+      if (!wrap) {
+        wrap = document.createElement('div');
+        wrap.className = 'message-reactions';
+        targetRow.appendChild(wrap);
+      }
+      wrap.innerHTML = '';
+
+      for (const [emoji, users] of entries) {
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        const reacted = currentUserId && users.some((u) => String(u) === String(currentUserId));
+        pill.className = `reaction-pill${reacted ? ' reacted' : ''}`;
+        pill.textContent = `${emoji} ${users.length}`;
+        pill.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (onReact) onReact(messageId, emoji);
+        });
+        wrap.appendChild(pill);
+      }
+    }
+
+    updateReactions(messageId, reactions) {
+      this.updateContainerReactions(this.container, messageId, reactions, this.currentUserId, this.onReact);
     }
 
     setCurrentUserId(userId) {
@@ -107,6 +197,9 @@
 
         row.appendChild(header);
         row.appendChild(bubble);
+        if (message.id && this.onReact) {
+          this.bindMessageReactions(row, bubble, message.id, this.onReact);
+        }
 
         this.container.appendChild(row);
 
