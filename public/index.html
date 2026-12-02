@@ -593,46 +593,135 @@
 
             <!-- TAB PANE 1: LIVE CHAT -->
             <div id="chatTab" class="tab-pane active">
-              
-              <!-- Chat Messages Scroll Container -->
-              <div id="chatMessagesContainer" class="chat-messages-container">
-                <div class="chat-start-notice">
-                  <span class="notice-icon">🔒</span>
-                  <span>Messages in this room are real-time, encrypted, and persist during your session.</span>
+              <!-- Public vs Password-Protected Private Couple Chat Switcher -->
+              <div class="chat-mode-switcher">
+                <button type="button" id="btnChatModePublic" class="chat-mode-btn active">
+                  <span>💬 Room Chat</span>
+                </button>
+                <button type="button" id="btnChatModePrivate" class="chat-mode-btn">
+                  <span>🔒 Private Couple</span>
+                  <span id="privateChatCountBadge" class="count-pill hidden">0</span>
+                  <span id="privateChatUnreadDot" class="private-unread-dot hidden"></span>
+                </button>
+              </div>
+
+              <!-- Sub-pane A: Public Room Chat -->
+              <div id="publicChatPane" class="chat-subpane">
+                <!-- Chat Messages Scroll Container -->
+                <div id="chatMessagesContainer" class="chat-messages-container">
+                  <div class="chat-start-notice">
+                    <span class="notice-icon">🔒</span>
+                    <span>Live chat — new joiners only see messages sent after they join.</span>
+                  </div>
+                </div>
+
+                <!-- Chat Input Bar (Sticky at Bottom) -->
+                <div class="chat-input-wrapper">
+                  <!-- Emoji Quick Bar -->
+                  <div class="emoji-quick-bar">
+                    <button type="button" class="quick-emoji-btn" data-emoji="🔥">🔥</button>
+                    <button type="button" class="quick-emoji-btn" data-emoji="😂">😂</button>
+                    <button type="button" class="quick-emoji-btn" data-emoji="❤️">❤️</button>
+                    <button type="button" class="quick-emoji-btn" data-emoji="👍">👍</button>
+                    <button type="button" class="quick-emoji-btn" data-emoji="🎉">🎉</button>
+                    <button type="button" class="quick-emoji-btn" data-emoji="👀">👀</button>
+                    <button type="button" class="quick-emoji-btn" data-emoji="👏">👏</button>
+                  </div>
+
+                  <form id="chatForm" class="chat-form">
+                    <div class="chat-input-row">
+                      <input 
+                        type="text" 
+                        id="chatInput" 
+                        class="chat-input" 
+                        placeholder="Say something to the room..." 
+                        autocomplete="off" 
+                        maxlength="1000"
+                      >
+                      <button type="submit" id="btnSendChat" class="btn-send-message" aria-label="Send message">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                          <line x1="22" y1="2" x2="11" y2="13"></line>
+                          <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                        </svg>
+                      </button>
+                    </div>
+                  </form>
                 </div>
               </div>
 
-              <!-- Chat Input Bar (Sticky at Bottom) -->
-              <div class="chat-input-wrapper">
-                <!-- Emoji Quick Bar -->
-                <div class="emoji-quick-bar">
-                  <button type="button" class="quick-emoji-btn" data-emoji="🔥">🔥</button>
-                  <button type="button" class="quick-emoji-btn" data-emoji="😂">😂</button>
-                  <button type="button" class="quick-emoji-btn" data-emoji="❤️">❤️</button>
-                  <button type="button" class="quick-emoji-btn" data-emoji="👍">👍</button>
-                  <button type="button" class="quick-emoji-btn" data-emoji="🎉">🎉</button>
-                  <button type="button" class="quick-emoji-btn" data-emoji="👀">👀</button>
-                  <button type="button" class="quick-emoji-btn" data-emoji="👏">👏</button>
+              <!-- Sub-pane B: Password-Protected Private Couple Chat -->
+              <div id="privateChatPane" class="chat-subpane hidden">
+                <!-- View 1: Create / Unlock Private Couple Room -->
+                <div id="privateLobbyView" class="private-lobby-view">
+                  <div class="private-card">
+                    <div class="private-card-title">❤️ Create Private Couple Room</div>
+                    <p class="private-card-desc">Set your own secret password. Only your partner / users with the password can enter &amp; read messages.</p>
+                    <form id="createPrivateRoomForm" class="private-create-form">
+                      <input type="text" id="privateRoomNameInput" class="chat-input private-field" placeholder="Private room name (e.g. Just Us ❤️)" maxlength="40" required>
+                      <input type="password" id="privateRoomPasswordInput" class="chat-input private-field" placeholder="Set secret password..." maxlength="64" required>
+                      <button type="submit" id="btnCreatePrivateRoom" class="btn btn-primary btn-block btn-sm">🔒 Create Private Chat</button>
+                    </form>
+                  </div>
+
+                  <div class="private-rooms-section">
+                    <div class="private-section-label">Active Private Rooms (<span id="privateRoomsCountNum">0</span>)</div>
+                    <div id="privateRoomsEmptyNotice" class="private-empty-notice">
+                      No private rooms yet. Any user can create one above with a secret password.
+                    </div>
+                    <ul id="privateRoomsList" class="private-rooms-list"></ul>
+                  </div>
                 </div>
 
-                <form id="chatForm" class="chat-form">
-                  <div class="chat-input-row">
-                    <input 
-                      type="text" 
-                      id="chatInput" 
-                      class="chat-input" 
-                      placeholder="Say something to the room..." 
-                      autocomplete="off" 
-                      maxlength="1000"
-                    >
-                    <button type="submit" id="btnSendChat" class="btn-send-message" aria-label="Send message">
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <line x1="22" y1="2" x2="11" y2="13"></line>
-                        <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
-                      </svg>
-                    </button>
+                <!-- View 2: Unlocked Private Couple Chat Feed -->
+                <div id="privateActiveChatView" class="private-active-chat hidden">
+                  <div class="private-active-header">
+                    <div class="private-active-meta">
+                      <span class="private-lock-badge">🔒</span>
+                      <div>
+                        <div id="privateActiveRoomName" class="private-active-title">Private Room</div>
+                        <div id="privateActiveRoomSub" class="private-active-sub">1 inside • Password protected</div>
+                      </div>
+                    </div>
+                    <button type="button" id="btnLeavePrivateRoom" class="btn btn-danger-outline btn-xs" title="Lock and exit private chat">Lock / Exit</button>
                   </div>
-                </form>
+
+                  <div id="privateMessagesContainer" class="chat-messages-container">
+                    <div class="chat-start-notice private-notice">
+                      <span class="notice-icon">🔐</span>
+                      <span>Private couple room — nobody else in the watch room can see these messages.</span>
+                    </div>
+                  </div>
+
+                  <div class="chat-input-wrapper">
+                    <div class="emoji-quick-bar">
+                      <button type="button" class="quick-emoji-btn private-emoji-btn" data-emoji="❤️">❤️</button>
+                      <button type="button" class="quick-emoji-btn private-emoji-btn" data-emoji="😘">😘</button>
+                      <button type="button" class="quick-emoji-btn private-emoji-btn" data-emoji="🥰">🥰</button>
+                      <button type="button" class="quick-emoji-btn private-emoji-btn" data-emoji="😂">😂</button>
+                      <button type="button" class="quick-emoji-btn private-emoji-btn" data-emoji="🔥">🔥</button>
+                      <button type="button" class="quick-emoji-btn private-emoji-btn" data-emoji="🙈">🙈</button>
+                    </div>
+
+                    <form id="privateChatForm" class="chat-form">
+                      <div class="chat-input-row">
+                        <input
+                          type="text"
+                          id="privateChatInput"
+                          class="chat-input"
+                          placeholder="Send a private message..."
+                          autocomplete="off"
+                          maxlength="1000"
+                        >
+                        <button type="submit" id="btnSendPrivateChat" class="btn-send-message private-send-btn" aria-label="Send private message">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                            <line x1="22" y1="2" x2="11" y2="13"></line>
+                            <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                          </svg>
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                </div>
               </div>
 
             </div>

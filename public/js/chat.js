@@ -37,7 +37,7 @@
       this.container.innerHTML = `
         <div class="chat-start-notice">
           <span class="notice-icon">🔒</span>
-          <span>Messages in this room are real-time, encrypted, and persist during your session.</span>
+          <span>Live chat — new joiners only see messages sent after they join.</span>
         </div>
       `;
     }

@@ -10,6 +10,7 @@
   let socket = null;
   let currentRoomId = null;
   let currentRoomName = null;
+  let isRoomAdmin = false;
   let currentParticipants = [];
   let isSharingLocalScreen = false;
   let roomMediaList = [];
@@ -20,6 +21,9 @@
   let isLocalInstantMovie = false;
   let bigScreenChatMinimized = false;
   let bigScreenUnreadCount = 0;
+  let roomPrivateList = [];
+  let activePrivateRoom = null;
+  let currentChatMode = 'public';
 
   // DOM Elements - Global & Header
   const lobbyView = document.getElementById('lobbyView');
@@ -158,6 +162,26 @@
   const chatMessagesContainer = document.getElementById('chatMessagesContainer');
   const chatForm = document.getElementById('chatForm');
   const chatInput = document.getElementById('chatInput');
+  const btnChatModePublic = document.getElementById('btnChatModePublic');
+  const btnChatModePrivate = document.getElementById('btnChatModePrivate');
+  const privateChatCountBadge = document.getElementById('privateChatCountBadge');
+  const privateChatUnreadDot = document.getElementById('privateChatUnreadDot');
+  const publicChatPane = document.getElementById('publicChatPane');
+  const privateChatPane = document.getElementById('privateChatPane');
+  const privateLobbyView = document.getElementById('privateLobbyView');
+  const createPrivateRoomForm = document.getElementById('createPrivateRoomForm');
+  const privateRoomNameInput = document.getElementById('privateRoomNameInput');
+  const privateRoomPasswordInput = document.getElementById('privateRoomPasswordInput');
+  const privateRoomsCountNum = document.getElementById('privateRoomsCountNum');
+  const privateRoomsEmptyNotice = document.getElementById('privateRoomsEmptyNotice');
+  const privateRoomsList = document.getElementById('privateRoomsList');
+  const privateActiveChatView = document.getElementById('privateActiveChatView');
+  const privateActiveRoomName = document.getElementById('privateActiveRoomName');
+  const privateActiveRoomSub = document.getElementById('privateActiveRoomSub');
+  const btnLeavePrivateRoom = document.getElementById('btnLeavePrivateRoom');
+  const privateMessagesContainer = document.getElementById('privateMessagesContainer');
+  const privateChatForm = document.getElementById('privateChatForm');
+  const privateChatInput = document.getElementById('privateChatInput');
 
   // DOM Elements - Modals & Toasts
   const nameOnboardingModal = document.getElementById('nameOnboardingModal');
@@ -311,15 +335,24 @@
     const pathParts = window.location.pathname.split('/').filter(Boolean);
     if (pathParts[0] === 'room' && pathParts[1]) {
       joinRoom(pathParts[1]);
+      return;
     }
+
+    // Support browser refresh when URL bar was masked for non-admin viewers
+    try {
+      const savedTabRoom = sessionStorage.getItem('watchroom_active_room');
+      if (savedTabRoom) {
+        joinRoom(savedTabRoom);
+      }
+    } catch (e) {}
   }
 
-  function updateBrowserUrl(roomId) {
-    if (roomId) {
+  function updateBrowserUrl(roomId, showCodeInUrl = false) {
+    if (roomId && showCodeInUrl) {
       const newUrl = `${window.location.origin}/?room=${encodeURIComponent(roomId)}`;
-      window.history.pushState({ roomId }, '', newUrl);
+      window.history.replaceState({ roomId }, '', newUrl);
     } else {
-      window.history.pushState({}, '', window.location.origin + '/');
+      window.history.replaceState({}, '', window.location.origin + '/');
     }
   }
 
@@ -363,22 +396,26 @@
     // Room joined response
     socket.on('room:joined', (data) => {
       currentRoomName = data.room.name;
+      isRoomAdmin = Boolean(data.room && data.room.isAdmin);
       currentParticipants = data.participants;
 
-      // Update room UI headers
+      // Keep room code visible in URL & badges ONLY for Admin
+      updateBrowserUrl(data.room.id, isRoomAdmin);
       updateRoomHeaderUI(data.room.id, data.room.name);
       renderParticipantsList(data.participants);
 
-      // Load persistent chat history & shared media list
-      ChatManager.loadHistory(data.messages);
+      // New joiners never see past messages (only live messages sent after joining)
+      ChatManager.loadHistory([]);
       if (bigScreenChatFeed) {
         bigScreenChatFeed.innerHTML = '';
-        for (const msg of (data.messages || []).slice(-18)) {
-          appendBigScreenChat(msg, false);
-        }
       }
       roomMediaList = Array.isArray(data.mediaList) ? data.mediaList : [];
       renderMediaFilesList();
+
+      roomPrivateList = Array.isArray(data.privateRooms) ? data.privateRooms : [];
+      activePrivateRoom = null;
+      resetPrivateChatUI();
+      renderPrivateRoomsList();
 
       // If someone is already sharing screen, show live banner and ensure WebRTC stream
       if (data.screenSharer) {
@@ -400,6 +437,50 @@
       }
 
       showToast(`Welcome to ${data.room.name}!`, 'success');
+    });
+
+    // Private Couple Chat events
+    socket.on('private:rooms-updated', (list) => {
+      roomPrivateList = Array.isArray(list) ? list : [];
+      if (activePrivateRoom) {
+        const latest = roomPrivateList.find((r) => r.id === activePrivateRoom.id);
+        if (latest) {
+          activePrivateRoom = latest;
+          if (privateActiveRoomSub) {
+            privateActiveRoomSub.textContent = `${latest.memberCount} inside • Password protected`;
+          }
+        }
+      }
+      renderPrivateRoomsList();
+    });
+
+    socket.on('private:unlocked', ({ privateRoom }) => {
+      if (!privateRoom) return;
+      activePrivateRoom = privateRoom;
+      clearPrivateMessages();
+      if (privateActiveRoomName) privateActiveRoomName.textContent = privateRoom.name;
+      if (privateActiveRoomSub) {
+        privateActiveRoomSub.textContent = `${privateRoom.memberCount} inside • Password protected`;
+      }
+      if (privateLobbyView) privateLobbyView.classList.add('hidden');
+      if (privateActiveChatView) privateActiveChatView.classList.remove('hidden');
+      switchChatMode('private');
+      if (privateChatInput) privateChatInput.focus();
+      showToast(`Unlocked private room "${privateRoom.name}"! 🔒`, 'success');
+    });
+
+    socket.on('private:left', () => {
+      resetPrivateChatUI();
+      showToast('Locked & exited private chat.', 'info');
+    });
+
+    socket.on('private:message', (msg) => {
+      if (!msg || !activePrivateRoom || msg.privateRoomId !== activePrivateRoom.id) return;
+      appendPrivateMessage(msg);
+    });
+
+    socket.on('private:error', ({ message }) => {
+      showToast(message || 'Private room error.', 'error');
     });
 
     // Shared media events
@@ -1817,14 +1898,16 @@
     const cleanId = String(roomId).trim().toLowerCase();
 
     currentRoomId = cleanId;
-    updateBrowserUrl(cleanId);
+    isRoomAdmin = false;
+    try { sessionStorage.setItem('watchroom_active_room', cleanId); } catch (e) {}
 
-    // Switch view to Room
+    // Switch view to Room (keep room code/copy buttons hidden until server confirms isAdmin)
     lobbyView.classList.add('hidden');
     roomView.classList.remove('hidden');
     headerRoomInfo.classList.remove('hidden');
     headerRoomActions.classList.remove('hidden');
     headerLeaveRoomBtn.classList.remove('hidden');
+    updateRoomHeaderUI(cleanId, 'Loading...');
 
     // Connect socket and join
     const sock = connectSocket();
@@ -1856,6 +1939,10 @@
     handleScreenInactive();
     roomMediaList = [];
     renderMediaFilesList();
+    roomPrivateList = [];
+    resetPrivateChatUI();
+    renderPrivateRoomsList();
+    switchChatMode('public');
     bigScreenChatMinimized = false;
     bigScreenUnreadCount = 0;
     if (bigScreenChatFeed) bigScreenChatFeed.innerHTML = '';
@@ -1870,8 +1957,10 @@
       socket.emit('room:leave');
     }
 
+    try { sessionStorage.removeItem('watchroom_active_room'); } catch (e) {}
     currentRoomId = null;
     currentRoomName = null;
+    isRoomAdmin = false;
     currentParticipants = [];
 
     // Switch view to Lobby
@@ -1881,7 +1970,7 @@
     headerLeaveRoomBtn.classList.add('hidden');
     lobbyView.classList.remove('hidden');
 
-    updateBrowserUrl(null);
+    updateBrowserUrl(null, false);
     showToast('You left the room.', 'success');
   }
 
@@ -1892,7 +1981,7 @@
   }
 
   function copyRoomLink() {
-    if (!currentRoomId) return;
+    if (!currentRoomId || !isRoomAdmin) return;
     triggerBadgeCopiedAnim(headerRoomBadge);
     triggerBadgeCopiedAnim(stageCopyCodePill);
     const url = `${window.location.origin}/?room=${encodeURIComponent(currentRoomId)}`;
@@ -1921,9 +2010,163 @@
 
   function updateRoomHeaderUI(roomId, roomName) {
     headerRoomName.textContent = roomName;
-    headerRoomCodeText.textContent = roomId.toUpperCase();
     roomStageName.textContent = roomName;
-    roomStageCode.textContent = roomId.toUpperCase();
+
+    // Room Code & Invite Link controls are strictly visible to Admin only
+    if (isRoomAdmin) {
+      headerRoomCodeText.textContent = roomId.toUpperCase();
+      roomStageCode.textContent = roomId.toUpperCase();
+      if (headerRoomBadge) headerRoomBadge.classList.remove('hidden');
+      if (headerCopyLinkBtn) headerCopyLinkBtn.classList.remove('hidden');
+      if (stageCopyCodePill) stageCopyCodePill.classList.remove('hidden');
+      if (btnDockCopyLink) btnDockCopyLink.classList.remove('hidden');
+    } else {
+      headerRoomCodeText.textContent = '••••••';
+      roomStageCode.textContent = 'PRIVATE';
+      if (headerRoomBadge) headerRoomBadge.classList.add('hidden');
+      if (headerCopyLinkBtn) headerCopyLinkBtn.classList.add('hidden');
+      if (stageCopyCodePill) stageCopyCodePill.classList.add('hidden');
+      if (btnDockCopyLink) btnDockCopyLink.classList.add('hidden');
+    }
+  }
+
+  // ==========================================================================
+  // Password-Protected Private Couple Chat
+  // ==========================================================================
+  function switchChatMode(mode) {
+    currentChatMode = mode === 'private' ? 'private' : 'public';
+    if (btnChatModePublic) btnChatModePublic.classList.toggle('active', currentChatMode === 'public');
+    if (btnChatModePrivate) btnChatModePrivate.classList.toggle('active', currentChatMode === 'private');
+    if (publicChatPane) publicChatPane.classList.toggle('hidden', currentChatMode !== 'public');
+    if (privateChatPane) privateChatPane.classList.toggle('hidden', currentChatMode !== 'private');
+
+    if (currentChatMode === 'private') {
+      if (privateChatUnreadDot) privateChatUnreadDot.classList.add('hidden');
+      if (privateMessagesContainer) {
+        privateMessagesContainer.scrollTop = privateMessagesContainer.scrollHeight;
+      }
+    } else {
+      ChatManager.scrollToBottom();
+    }
+  }
+
+  function clearPrivateMessages() {
+    if (!privateMessagesContainer) return;
+    privateMessagesContainer.innerHTML = `
+      <div class="chat-start-notice private-notice">
+        <span class="notice-icon">🔐</span>
+        <span>Private couple room — nobody else in the watch room can see these messages.</span>
+      </div>
+    `;
+  }
+
+  function resetPrivateChatUI() {
+    activePrivateRoom = null;
+    clearPrivateMessages();
+    if (privateActiveChatView) privateActiveChatView.classList.add('hidden');
+    if (privateLobbyView) privateLobbyView.classList.remove('hidden');
+  }
+
+  function renderPrivateRoomsList() {
+    if (!privateRoomsList || !privateRoomsEmptyNotice || !privateRoomsCountNum) return;
+    privateRoomsCountNum.textContent = roomPrivateList.length;
+    if (privateChatCountBadge) {
+      privateChatCountBadge.textContent = roomPrivateList.length;
+      privateChatCountBadge.classList.toggle('hidden', roomPrivateList.length === 0);
+    }
+    privateRoomsEmptyNotice.classList.toggle('hidden', roomPrivateList.length > 0);
+    privateRoomsList.innerHTML = '';
+
+    for (const pr of roomPrivateList) {
+      const li = document.createElement('li');
+      li.className = 'private-room-item';
+
+      const rowTop = document.createElement('div');
+      rowTop.className = 'private-room-row';
+      const titleWrap = document.createElement('div');
+      const nameEl = document.createElement('div');
+      nameEl.className = 'private-room-name';
+      nameEl.textContent = `🔒 ${pr.name}`;
+      const metaEl = document.createElement('div');
+      metaEl.className = 'private-room-meta';
+      metaEl.textContent = `Created by ${pr.creatorName} • ${pr.memberCount} inside`;
+      titleWrap.appendChild(nameEl);
+      titleWrap.appendChild(metaEl);
+      rowTop.appendChild(titleWrap);
+      li.appendChild(rowTop);
+
+      const isCurrent = activePrivateRoom && activePrivateRoom.id === pr.id;
+      if (isCurrent) {
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'btn btn-primary btn-xs';
+        openBtn.textContent = 'Open Unlocked Chat';
+        openBtn.addEventListener('click', () => {
+          if (privateLobbyView) privateLobbyView.classList.add('hidden');
+          if (privateActiveChatView) privateActiveChatView.classList.remove('hidden');
+          switchChatMode('private');
+        });
+        li.appendChild(openBtn);
+      } else {
+        const unlockForm = document.createElement('form');
+        unlockForm.className = 'private-unlock-form';
+        const passInput = document.createElement('input');
+        passInput.type = 'password';
+        passInput.className = 'chat-input private-unlock-input';
+        passInput.placeholder = 'Enter password to unlock...';
+        passInput.required = true;
+        const unlockBtn = document.createElement('button');
+        unlockBtn.type = 'submit';
+        unlockBtn.className = 'btn btn-primary btn-xs';
+        unlockBtn.textContent = 'Unlock';
+        unlockForm.appendChild(passInput);
+        unlockForm.appendChild(unlockBtn);
+        unlockForm.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const pwd = passInput.value;
+          if (!pwd || !socket || !currentRoomId) return;
+          socket.emit('private:join', { privateRoomId: pr.id, password: pwd });
+          passInput.value = '';
+        });
+        li.appendChild(unlockForm);
+      }
+
+      privateRoomsList.appendChild(li);
+    }
+  }
+
+  function appendPrivateMessage(msg) {
+    if (!privateMessagesContainer || !msg) return;
+    const isMe = String(msg.senderId) === String(UserStorage.getUserId());
+    const timeStr = ChatManager.formatLocalTime(msg.timestamp);
+
+    const row = document.createElement('div');
+    row.className = `chat-message-row ${isMe ? 'me' : 'other'}`;
+
+    const header = document.createElement('div');
+    header.className = 'message-header';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'sender-name';
+    nameSpan.textContent = isMe ? 'You' : msg.senderName;
+    const timeSpan = document.createElement('span');
+    timeSpan.className = 'message-time';
+    timeSpan.textContent = timeStr;
+    header.appendChild(nameSpan);
+    header.appendChild(timeSpan);
+
+    const bubble = document.createElement('div');
+    bubble.className = 'message-bubble';
+    bubble.textContent = msg.text;
+
+    row.appendChild(header);
+    row.appendChild(bubble);
+    privateMessagesContainer.appendChild(row);
+    privateMessagesContainer.scrollTop = privateMessagesContainer.scrollHeight;
+
+    if (!isMe && (currentChatMode !== 'private' || !ChatManager.isTabActive)) {
+      if (privateChatUnreadDot) privateChatUnreadDot.classList.remove('hidden');
+      ChatManager.playNotificationSound();
+    }
   }
 
   // ==========================================================================
@@ -1952,6 +2195,7 @@
             <div class="participant-name-row">
               <span class="participant-name">${escapeHTML(p.userName)}</span>
               ${isMe ? '<span class="you-tag">You</span>' : ''}
+              ${p.isAdmin ? '<span class="admin-tag">Admin</span>' : ''}
             </div>
             <span class="participant-status-text">
               <span class="status-dot-sm"></span>
@@ -2277,14 +2521,70 @@
       chatInput.focus();
     });
 
-    // 9. Quick Emoji Buttons
+    // 9. Quick Emoji Buttons & Private Couple Chat Listeners
     document.querySelectorAll('.quick-emoji-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         const emoji = btn.getAttribute('data-emoji');
-        chatInput.value += emoji;
-        chatInput.focus();
+        if (btn.classList.contains('private-emoji-btn') && privateChatInput) {
+          privateChatInput.value += emoji;
+          privateChatInput.focus();
+        } else {
+          chatInput.value += emoji;
+          chatInput.focus();
+        }
       });
     });
+
+    if (btnChatModePublic) {
+      btnChatModePublic.addEventListener('click', () => switchChatMode('public'));
+    }
+    if (btnChatModePrivate) {
+      btnChatModePrivate.addEventListener('click', () => switchChatMode('private'));
+    }
+
+    if (createPrivateRoomForm) {
+      createPrivateRoomForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (!socket || !currentRoomId) {
+          showToast('Join a watch room first.', 'error');
+          return;
+        }
+        const name = (privateRoomNameInput.value || '').trim();
+        const password = privateRoomPasswordInput.value || '';
+        if (!name || !password) {
+          showToast('Enter both room name and password.', 'error');
+          return;
+        }
+        socket.emit('private:create', { name, password });
+        privateRoomNameInput.value = '';
+        privateRoomPasswordInput.value = '';
+      });
+    }
+
+    if (btnLeavePrivateRoom) {
+      btnLeavePrivateRoom.addEventListener('click', () => {
+        if (socket && activePrivateRoom) {
+          socket.emit('private:leave', { privateRoomId: activePrivateRoom.id });
+        } else {
+          resetPrivateChatUI();
+        }
+      });
+    }
+
+    if (privateChatForm) {
+      privateChatForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (!socket || !currentRoomId || !activePrivateRoom) {
+          showToast('Unlock a private room first.', 'error');
+          return;
+        }
+        const text = (privateChatInput.value || '').trim();
+        if (!text) return;
+        socket.emit('private:send', { privateRoomId: activePrivateRoom.id, text });
+        privateChatInput.value = '';
+        privateChatInput.focus();
+      });
+    }
 
     // 10. Sidebar Tab Switches
     const activateSidebarTab = (tabName) => {

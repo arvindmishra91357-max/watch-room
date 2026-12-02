@@ -54,41 +54,35 @@ function setupSocket(io) {
         });
 
         const participants = store.getParticipants(cleanRoomId);
-        const messages = store.getMessages(cleanRoomId);
+        const enrichedParticipant = participants.find((p) => p.socketId === socket.id) || participant;
+        const isAdmin = store.isUserAdmin(cleanRoomId, cleanUserId);
         const screenSharer = store.getScreenSharer(cleanRoomId);
         const mediaList = store.getMediaList(cleanRoomId);
         const activeMedia = store.getActiveMedia(cleanRoomId);
+        const privateRooms = store.getPrivateChatRoomsSummary(cleanRoomId);
 
-        // Send full sync to the joining client
+        // New joiners do NOT receive prior chat history; join events only appear in Users list
         socket.emit('room:joined', {
           room: {
             id: room.id,
             name: room.name,
-            createdAt: room.createdAt
+            createdAt: room.createdAt,
+            isAdmin
           },
           currentUserId: cleanUserId,
           participants,
-          messages,
+          messages: [],
           screenSharer,
           mediaList,
-          activeMedia
+          activeMedia,
+          privateRooms
         });
 
-        // Notify other room participants
-        socket.to(cleanRoomId).emit('room:participant-joined', participant);
+        // Notify other room participants (Users list updates live without chat noise)
+        socket.to(cleanRoomId).emit('room:participant-joined', enrichedParticipant);
         io.to(cleanRoomId).emit('room:participants-updated', participants);
 
-        // Create persistent system join notification message in chat
-        const sysMsg = store.addMessage(cleanRoomId, {
-          id: uuidv4(),
-          senderId: 'system',
-          senderName: 'System',
-          text: `${cleanUserName} joined the room`,
-          timestamp: new Date().toISOString()
-        });
-        io.to(cleanRoomId).emit('chat:message', sysMsg);
-
-        console.log(`[Socket] User ${cleanUserName} (${cleanUserId}) joined room ${cleanRoomId}`);
+        console.log(`[Socket] User ${cleanUserName} (${cleanUserId}) joined room ${cleanRoomId} (admin=${isAdmin})`);
       } catch (err) {
         console.error('[Socket] room:join error:', err);
         socket.emit('error:message', { message: 'Failed to join room.' });
@@ -490,6 +484,101 @@ function setupSocket(io) {
       }
     });
 
+    // 6e. Password-Protected Private Couple Chat Rooms
+    socket.on('private:create', ({ name, password } = {}) => {
+      try {
+        const { roomId, userId, userName } = socket.data;
+        if (!roomId || !userId) {
+          return socket.emit('private:error', { message: 'Join a watch room first.' });
+        }
+
+        const result = store.createPrivateChatRoom(roomId, {
+          name,
+          password,
+          creatorId: userId,
+          creatorName: userName,
+          creatorSocketId: socket.id
+        });
+        if (!result.ok) {
+          return socket.emit('private:error', { message: result.error });
+        }
+
+        socket.emit('private:unlocked', { privateRoom: result.privateRoom });
+        io.to(roomId).emit('private:rooms-updated', store.getPrivateChatRoomsSummary(roomId));
+      } catch (err) {
+        console.error('[Socket] private:create error:', err);
+        socket.emit('private:error', { message: 'Failed to create private room.' });
+      }
+    });
+
+    socket.on('private:join', ({ privateRoomId, password } = {}) => {
+      try {
+        const { roomId, userId } = socket.data;
+        if (!roomId || !userId || !privateRoomId) {
+          return socket.emit('private:error', { message: 'Invalid private room request.' });
+        }
+
+        const result = store.joinPrivateChatRoom(roomId, privateRoomId, password, socket.id);
+        if (!result.ok) {
+          return socket.emit('private:error', { message: result.error });
+        }
+
+        socket.emit('private:unlocked', { privateRoom: result.privateRoom });
+        io.to(roomId).emit('private:rooms-updated', store.getPrivateChatRoomsSummary(roomId));
+      } catch (err) {
+        console.error('[Socket] private:join error:', err);
+        socket.emit('private:error', { message: 'Failed to unlock private room.' });
+      }
+    });
+
+    socket.on('private:leave', ({ privateRoomId } = {}) => {
+      try {
+        const { roomId } = socket.data;
+        if (!roomId || !privateRoomId) return;
+
+        store.leavePrivateChatRoom(roomId, privateRoomId, socket.id);
+        socket.emit('private:left', { privateRoomId });
+        io.to(roomId).emit('private:rooms-updated', store.getPrivateChatRoomsSummary(roomId));
+      } catch (err) {
+        console.error('[Socket] private:leave error:', err);
+      }
+    });
+
+    socket.on('private:send', ({ privateRoomId, text } = {}) => {
+      try {
+        const { roomId, userId, userName } = socket.data;
+        if (!roomId || !userId || !privateRoomId) {
+          return socket.emit('private:error', { message: 'Private room is locked or inactive.' });
+        }
+        if (!text || typeof text !== 'string' || text.trim().length === 0) {
+          return socket.emit('private:error', { message: 'Message cannot be empty.' });
+        }
+
+        const targetInfo = store.getPrivateChatMembersForSender(roomId, privateRoomId, socket.id);
+        if (!targetInfo) {
+          return socket.emit('private:error', { message: 'You must unlock this private room with the password first.' });
+        }
+
+        const cleanText = xss(text.trim().slice(0, 2000), sanitizeOptions);
+        const msg = {
+          id: uuidv4(),
+          privateRoomId,
+          senderId: userId,
+          senderName: userName,
+          text: cleanText,
+          timestamp: new Date().toISOString()
+        };
+
+        // Deliver ONLY to unlocked members of this password-protected private room
+        for (const memberSocketId of targetInfo.memberSockets) {
+          io.to(memberSocketId).emit('private:message', msg);
+        }
+      } catch (err) {
+        console.error('[Socket] private:send error:', err);
+        socket.emit('private:error', { message: 'Failed to send private message.' });
+      }
+    });
+
     // 7. Explicit leave room
     socket.on('room:leave', () => {
       handleUserExit(socket, io);
@@ -518,6 +607,11 @@ function handleUserExit(socket, io) {
         io.to(roomId).emit('screen:stopped');
       }
 
+      const privateChanged = store.removeSocketFromAllPrivateChats(roomId, socket.id);
+      if (privateChanged) {
+        io.to(roomId).emit('private:rooms-updated', store.getPrivateChatRoomsSummary(roomId));
+      }
+
       const participants = store.getParticipants(roomId);
       io.to(roomId).emit('room:participant-left', {
         socketId: socket.id,
@@ -525,16 +619,6 @@ function handleUserExit(socket, io) {
         userName
       });
       io.to(roomId).emit('room:participants-updated', participants);
-
-      // System notification
-      const sysMsg = store.addMessage(roomId, {
-        id: uuidv4(),
-        senderId: 'system',
-        senderName: 'System',
-        text: `${userName} left the room`,
-        timestamp: new Date().toISOString()
-      });
-      io.to(roomId).emit('chat:message', sysMsg);
 
       console.log(`[Socket] User ${userName} left room ${roomId}`);
     }

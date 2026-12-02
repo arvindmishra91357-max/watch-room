@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
 const UPLOADS_DIR = path.join(__dirname, '..', 'uploads');
@@ -20,6 +21,7 @@ class Store {
     this.activeParticipants = new Map(); // roomId -> Map<socketId, { socketId, userId, userName, joinedAt, isSharingScreen }>
     this.roomMedia = new Map(); // roomId -> Array<MediaItem>
     this.activeMedia = new Map(); // roomId -> ActiveMediaState | null
+    this.privateChats = new Map(); // roomId -> Map<privateRoomId, PrivateRoom>
     this.loadFromDisk();
   }
 
@@ -184,10 +186,21 @@ class Store {
     return null;
   }
 
+  isUserAdmin(roomId, userId) {
+    const room = this.getRoom(roomId);
+    if (!room || !room.hostId || !userId) return false;
+    return String(room.hostId) === String(userId);
+  }
+
   getParticipants(roomId) {
     const cleanId = String(roomId).trim().toLowerCase();
     if (!this.activeParticipants.has(cleanId)) return [];
-    return Array.from(this.activeParticipants.get(cleanId).values());
+    const room = this.getRoom(cleanId);
+    const hostId = room && room.hostId ? String(room.hostId) : null;
+    return Array.from(this.activeParticipants.get(cleanId).values()).map((p) => ({
+      ...p,
+      isAdmin: Boolean(hostId && String(p.userId) === hostId)
+    }));
   }
 
   getParticipantBySocket(roomId, socketId) {
@@ -302,6 +315,136 @@ class Store {
     };
     this.activeMedia.set(cleanId, updated);
     return updated;
+  }
+
+  // =========================================================================
+  // Password-Protected Private Couple Chat Rooms (In-Memory Only, Never Logged)
+  // =========================================================================
+  hashPrivatePassword(password) {
+    const salt = crypto.randomBytes(16).toString('hex');
+    const derived = crypto.scryptSync(String(password), salt, 32).toString('hex');
+    return `${salt}:${derived}`;
+  }
+
+  verifyPrivatePassword(password, storedHash) {
+    if (!storedHash || typeof storedHash !== 'string' || !storedHash.includes(':')) return false;
+    const [salt, expectedHex] = storedHash.split(':');
+    if (!salt || !expectedHex) return false;
+    const derived = crypto.scryptSync(String(password), salt, 32);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  }
+
+  sanitizePrivateRoom(pr) {
+    return {
+      id: pr.id,
+      name: pr.name,
+      creatorName: pr.creatorName,
+      memberCount: pr.memberSockets.size,
+      createdAt: pr.createdAt
+    };
+  }
+
+  createPrivateChatRoom(roomId, { name, password, creatorId, creatorName, creatorSocketId }) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    const cleanName = String(name || '').trim().slice(0, 40);
+    const rawPass = String(password || '');
+    if (cleanName.length < 1) {
+      return { ok: false, error: 'Please enter a private room name.' };
+    }
+    if (rawPass.length < 1) {
+      return { ok: false, error: 'Please set a password for the private room.' };
+    }
+
+    if (!this.privateChats.has(cleanId)) {
+      this.privateChats.set(cleanId, new Map());
+    }
+    const map = this.privateChats.get(cleanId);
+    for (const existing of map.values()) {
+      if (existing.name.toLowerCase() === cleanName.toLowerCase()) {
+        return { ok: false, error: 'A private room with this name already exists. Join it or pick another name.' };
+      }
+    }
+
+    const privateRoomId = `priv-${crypto.randomUUID().slice(0, 8)}`;
+    const pr = {
+      id: privateRoomId,
+      name: cleanName,
+      creatorId: String(creatorId || ''),
+      creatorName: String(creatorName || 'User'),
+      passwordHash: this.hashPrivatePassword(rawPass),
+      memberSockets: new Set(creatorSocketId ? [creatorSocketId] : []),
+      createdAt: new Date().toISOString()
+    };
+    map.set(privateRoomId, pr);
+    return { ok: true, privateRoom: this.sanitizePrivateRoom(pr) };
+  }
+
+  joinPrivateChatRoom(roomId, privateRoomId, password, socketId) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    const map = this.privateChats.get(cleanId);
+    const pr = map && map.get(privateRoomId);
+    if (!pr) {
+      return { ok: false, error: 'Private room not found or has closed.' };
+    }
+    if (!this.verifyPrivatePassword(password, pr.passwordHash)) {
+      return { ok: false, error: 'Incorrect password. Access denied.' };
+    }
+    if (socketId) {
+      pr.memberSockets.add(socketId);
+    }
+    return { ok: true, privateRoom: this.sanitizePrivateRoom(pr) };
+  }
+
+  leavePrivateChatRoom(roomId, privateRoomId, socketId) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    const map = this.privateChats.get(cleanId);
+    if (!map) return null;
+    const pr = map.get(privateRoomId);
+    if (!pr) return null;
+    pr.memberSockets.delete(socketId);
+    if (pr.memberSockets.size === 0) {
+      map.delete(privateRoomId);
+      return null;
+    }
+    return this.sanitizePrivateRoom(pr);
+  }
+
+  removeSocketFromAllPrivateChats(roomId, socketId) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    const map = this.privateChats.get(cleanId);
+    if (!map) return false;
+    let changed = false;
+    for (const [privId, pr] of Array.from(map.entries())) {
+      if (pr.memberSockets.delete(socketId)) {
+        changed = true;
+        if (pr.memberSockets.size === 0) {
+          map.delete(privId);
+        }
+      }
+    }
+    return changed;
+  }
+
+  getPrivateChatRoomsSummary(roomId) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    const map = this.privateChats.get(cleanId);
+    if (!map) return [];
+    return Array.from(map.values()).map((pr) => this.sanitizePrivateRoom(pr));
+  }
+
+  getPrivateChatMembersForSender(roomId, privateRoomId, senderSocketId) {
+    const cleanId = String(roomId).trim().toLowerCase();
+    const map = this.privateChats.get(cleanId);
+    const pr = map && map.get(privateRoomId);
+    if (!pr || !pr.memberSockets.has(senderSocketId)) {
+      return null;
+    }
+    return {
+      privateRoom: this.sanitizePrivateRoom(pr),
+      memberSockets: Array.from(pr.memberSockets)
+    };
   }
 }
 
